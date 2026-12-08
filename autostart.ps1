@@ -81,6 +81,10 @@ if (PortOpen 11434) {
 
 # 3) application services - EACH component independently idempotent
 #    (do not gate the whole stack on 5173: A/B/nginx may be dead while vite is alive)
+#    Every launcher below uses -WindowStyle Hidden + output redirection so NO console
+#    window appears on the desktop. "Minimized" is NOT enough: it still leaves a
+#    taskbar button. Start-Process alone cannot avoid the initial conhost creation,
+#    so the console is hidden from the very first frame instead.
 $py     = Join-Path $root 'backend-python\.venv\Scripts\python.exe'
 $beA    = Join-Path $root 'backend-python'
 $beB    = Join-Path $root 'backend-b'
@@ -118,15 +122,21 @@ $env:KH_EMBEDDING_MODEL               = 'bge-m3'
 if (PortOpen 8010) {
   W "skip backend A (8010 already listening)"
 } elseif (Test-Path $py) {
-  Start-Process -FilePath $py -ArgumentList 'run_a.py' -WorkingDirectory $beA -WindowStyle Minimized
-  W "backend A launched (8010)"
+  $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+  $out = Join-Path $logDir ("a_out_$stamp.log")
+  $err = Join-Path $logDir ("a_err_$stamp.log")
+  Start-Process -FilePath $py -ArgumentList 'run_a.py' -WorkingDirectory $beA -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+  W "backend A launched (8010, hidden)"
 } else { W "ERROR python venv not found: $py" }
 
 if (PortOpen 8001) {
   W "skip backend B (8001 already listening)"
 } elseif (Test-Path $py) {
-  Start-Process -FilePath $py -ArgumentList '-m','uvicorn','app.main:app','--host','127.0.0.1','--port','8001' -WorkingDirectory $beB -WindowStyle Minimized
-  W "backend B launched (8001)"
+  $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+  $out = Join-Path $logDir ("b_out_$stamp.log")
+  $err = Join-Path $logDir ("b_err_$stamp.log")
+  Start-Process -FilePath $py -ArgumentList '-m','uvicorn','app.main:app','--host','127.0.0.1','--port','8001' -WorkingDirectory $beB -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+  W "backend B launched (8001, hidden)"
 } else { W "ERROR python venv not found: $py" }
 
 if (PortOpen 8080) {
@@ -143,8 +153,11 @@ if (PortOpen 5173) {
   # it /api is proxied straight to backend A (8010) and the B-only routes (contracts,
   # drafts, cases, overview/b) return 404 instead of being routed by nginx.
   $env:VITE_NGINX_PORT = '8080'
-  Start-Process -FilePath 'cmd.exe' -ArgumentList '/c',"`"$npmCmd`"",'run','dev','--','--host','127.0.0.1','--port','5173' -WorkingDirectory $fe -WindowStyle Minimized
-  W "frontend vite launched (5173, proxy -> nginx 8080)"
+  $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+  $out = Join-Path $logDir ("front_out_$stamp.log")
+  $err = Join-Path $logDir ("front_err_$stamp.log")
+  Start-Process -FilePath 'cmd.exe' -ArgumentList '/c',"`"$npmCmd`"",'run','dev','--','--host','127.0.0.1','--port','5173' -WorkingDirectory $fe -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+  W "frontend vite launched (5173, proxy -> nginx 8080, hidden)"
 } else { W "ERROR npm.cmd not found: $npmCmd" }
 
 # 4) wait until the app is actually serving

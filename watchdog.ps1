@@ -93,9 +93,15 @@ $env:KH_EMBEDDING_MODEL               = 'bge-m3'
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $restarted = @()
 
+# All launches below use -WindowStyle Hidden + redirection so restarting a dead
+# component never pops a console window on the desktop. "Minimized" is not enough:
+# it still leaves a taskbar button.
+
 # backend A (8010)
 if (PortOpen 8010) { } elseif (Test-Path $py) {
-  Start-Process -FilePath $py -ArgumentList 'run_a.py' -WorkingDirectory $beA -WindowStyle Minimized
+  $outA = Join-Path $logSub ("a_out_$stamp.log")
+  $errA = Join-Path $logSub ("a_err_$stamp.log")
+  Start-Process -FilePath $py -ArgumentList 'run_a.py' -WorkingDirectory $beA -WindowStyle Hidden -RedirectStandardOutput $outA -RedirectStandardError $errA
   $restarted += 'A8010'
 } else { W 'ERROR python venv not found for A' }
 
@@ -103,7 +109,7 @@ if (PortOpen 8010) { } elseif (Test-Path $py) {
 if (PortOpen 8001) { } elseif (Test-Path $py) {
   $out = Join-Path $logSub ("b_out_$stamp.log")
   $err = Join-Path $logSub ("b_err_$stamp.log")
-  $p = Start-Process -FilePath $py -ArgumentList '-m','uvicorn','app.main:app','--host','127.0.0.1','--port','8001' -WorkingDirectory $beB -WindowStyle Minimized -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+  $p = Start-Process -FilePath $py -ArgumentList '-m','uvicorn','app.main:app','--host','127.0.0.1','--port','8001' -WorkingDirectory $beB -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
   $restarted += ("B8001(pid=" + $p.Id + ",log=" + $stamp + ")")
 } else { W 'ERROR python venv not found for B' }
 
@@ -118,7 +124,9 @@ if (PortOpen 8080) { } elseif (Test-Path $nginx) {
 # so without it /api is proxied straight to backend A and B-only routes 404.
 $env:VITE_NGINX_PORT = '8080'
 if (PortOpen 5173) { } elseif (Test-Path $npmCmd) {
-  Start-Process -FilePath 'cmd.exe' -ArgumentList '/c',"`"$npmCmd`"",'run','dev','--','--host','127.0.0.1','--port','5173' -WorkingDirectory $fe -WindowStyle Minimized
+  $outF = Join-Path $logSub ("front_out_$stamp.log")
+  $errF = Join-Path $logSub ("front_err_$stamp.log")
+  Start-Process -FilePath 'cmd.exe' -ArgumentList '/c',"`"$npmCmd`"",'run','dev','--','--host','127.0.0.1','--port','5173' -WorkingDirectory $fe -WindowStyle Hidden -RedirectStandardOutput $outF -RedirectStandardError $errF
   $restarted += 'front5173'
 } else { W 'ERROR npm.cmd not found' }
 
