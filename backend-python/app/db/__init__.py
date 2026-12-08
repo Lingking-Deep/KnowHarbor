@@ -1,0 +1,1 @@
+"""数据库层：SQLAlchemy 2.x 基类、AsyncSession 工厂与只读连通性探测。"""

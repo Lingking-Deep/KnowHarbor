@@ -1,0 +1,35 @@
+/* ==========================================================================
+   与设计源（docs/reference/KnowHarbor_reference.html）逐条对齐的补丁区
+   —— 这些规则参考里有、实现曾缺失；放在最后加载的 components.css 里，
+      保证优先级（main.ts: theme → layout → components）。
+   改动依据：docs/parity/css_diff.md「A. 仅参考 HTML 有」小节。
+   ========================================================================== */
+
+/* 拖拽悬停态 */
+.dropzone.dz-on{border-color:var(--accent);background:rgba(31,160,106,.1)}
+
+/* 字段级错误提示（markErr 注入的 .field-err-msg） */
+.field-err-msg{display:block;font-size:calc(11.5px + var(--fs,0px));color:#ef8b82;margin-top:4px}
+body.light .field-err-msg{color:#b4453c}
+
+/* 宽弹层 */
+.modal-box.wide{width:min(780px,100%)}
+
+/* 键盘可达焦点环 */
+[onclick]:focus-visible,[tabindex="0"]:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+
+/* 模型配置 · 卡片右上的「...」操作菜单锚点
+   —— .mini-actions 是 flex 容器（参考里没有 position），而菜单是绝对定位，
+      缺这行时浮层会跑到最近的定位祖先（页面右侧/右上角），正是用户报的"偏离过远"。
+      加 relative 不改变 .mini-actions 的任何尺寸与排列，只提供定位参照。 */
+.model-card .mini-actions{position:relative}
+
+/* 检索关键字高亮（13.docx 第 4 条）：标题、正文片段、查看原文同步生效 */
+mark.hl{
+  background:rgba(31,160,106,.22);
+  color:inherit;
+  padding:0 .12em;
+  border-radius:2px;
+  font-weight:600;
+}
+body.light mark.hl{background:rgba(31,160,106,.26)}

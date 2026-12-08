@@ -1,0 +1,6 @@
+# WeKnora Python Backend - development/test dependencies
+-r requirements.txt
+
+pytest>=8.0,<9.0
+pytest-asyncio>=0.24,<1.0
+aiosqlite>=0.20,<1.0 # M1 隔离 SQLite 测试驱动（仅 dev/test）

@@ -1,0 +1,9 @@
+# 迁移脚本目录（阶段 1 为空：不执行任何数据库迁移）
+
+阶段 4/8/9 新增 Overlay 表时在此生成：
+`alembic revision -m "create overlay_feedback"`
+
+注意：
+- 版本表为 `alembic_version_overlay`，与上游 `schema_migrations` 隔离；
+- 只允许 `overlay_*` / `lg_*` 表；
+- 首次执行需要先解决 Python 到 Postgres 的网络接入（见 docs/OWNERSHIP.md）。

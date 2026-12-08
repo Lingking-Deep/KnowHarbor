@@ -1,0 +1,18 @@
+[project]
+name = "weknora-backend-python"
+version = "0.1.0"
+description = "WeKnora enterprise secondary-development Python backend (FastAPI skeleton)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "unit: fast tests that do not need external services",
+    "integration: tests against the isolated test database and/or live Go service",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

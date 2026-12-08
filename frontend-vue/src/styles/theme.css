@@ -1,0 +1,83 @@
+:root{
+  --bg:#09110d; --bg2:#0d1712; --panel:#122019; --panel2:#16281f; --panel3:#1b3226;
+  --border:#315841; --border2:#45775b; --text:#e8f1e9; --text2:#a2b4a7; --text3:#748a7b;
+  --accent:#1fa06a; --accent2:#2ed095; --accent-dim:#163f2c; --accent-soft:rgba(31,160,106,.12);
+  --danger:#e06b60; --warn:#d3a047; --shadow:0 10px 30px rgba(0,0,0,.28);
+  --font:"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+  --mono:"Cascadia Code",Consolas,"SFMono-Regular",monospace;
+}
+/* 字号驱动：设置面板改写 --fs，全部 font-size 以 calc(14px + var(--fs)) 方式跟随 */
+html{--fs:0px}
+*{box-sizing:border-box}
+[hidden],.hidden{display:none!important}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 var(--font);-webkit-font-smoothing:antialiased;overflow:hidden}
+button,input,select,textarea{font:inherit;color:inherit}
+/* 所有表单控件统一深色：禁止出现白底反光 */
+input,select,textarea{background:#0f1c15;border:1px solid var(--border2);border-radius:8px;padding:8px 11px;outline:none;color:var(--text);font-size:calc(14px + var(--fs,0px))}
+input::placeholder,textarea::placeholder{color:#6f8a79}
+option{background:#0f1c15;color:var(--text)}
+button{cursor:pointer;border:0;background:none}
+a{color:var(--accent2);text-decoration:none}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:#2a4433;border-radius:8px}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ---------- 浅色主题覆盖（点击顶栏主题图标 / 设置-主题模式 切换） ---------- */
+body.light{
+  --bg:#f3f6f3; --bg2:#e9efe9; --panel:#ffffff; --panel2:#f4f7f4; --panel3:#e6eee8;
+  --border:#c6d6ca; --border2:#a9c2b1; --text:#182420; --text2:#42564b; --text3:#697c70;
+  --accent:#178a59; --accent2:#0f7d4f; --accent-dim:#d3ecdd; --accent-soft:rgba(23,138,89,.1);
+  --shadow:0 10px 30px rgba(20,60,40,.10);
+  background:var(--bg);color:var(--text);
+}
+body.light ::-webkit-scrollbar-thumb{background:#b9ccbf}
+body.light .strip{background:#e4efe7;border-bottom-color:#cfe2d6}
+body.light .strip span{color:#3c6b52}body.light .strip b{color:#1c4d36}
+body.light .topbar{background:#fbfdfb;border-bottom-color:var(--border)}
+body.light .searchbar{background:#f1f5f2;border-color:var(--border)}
+body.light input,body.light select,body.light textarea{background:#fbfdfc;border-color:var(--border2);color:var(--text)}
+body.light option{background:#fbfdfc;color:var(--text)}
+body.light input::placeholder,body.light textarea::placeholder,body.light .searchbar input::placeholder{color:#87988c}
+body.light .kbd{border-color:#cadccc}
+body.light .sidebar{background:#f7faf7;border-right-color:var(--border)}
+body.light .navlabel,body.light .set-group p{color:#6f8a79}
+body.light .side-foot,body.light .account-btn{background:#f2f7f3}
+body.light .avatar-menu{background:#ffffff;border-color:#d4e2d8;box-shadow:0 22px 55px rgba(20,60,40,.22)}
+body.light .am-head{border-bottom-color:#e2ece5}
+body.light .am-head b{color:#182420}body.light .am-head small{color:#69786e}
+body.light .am-item{color:#2a352f}body.light .am-item svg{color:#5c6c62}
+body.light .am-item:hover{background:#eef4ef}body.light .am-sep{background:#e2ece5}
+body.light .mod-card,body.light .hero{border-color:#8fbfa2;background:linear-gradient(110deg,#f7fbf8 0%,#eef7f1 45%,#f3faf5 100%)}
+body.light .mc-metric{color:#182420}
+body.light .hero p,body.light .modal-tip,body.light .banner{color:#39614b}
+body.light .banner b{color:#1c4d36}
+body.light .hero .snap{color:#2c6446;background:#e7f3ea;border-color:#bcdcc8}
+body.light .hero-act{background:#f4f9f5;color:var(--text);border-color:#cfe3d6}
+body.light .hero-act:hover{background:#eaf5ee;border-color:#9fd0b0}
+body.light .hero-act small{color:#577764}body.light .hero-act .arw{color:#4f8a68}
+body.light .row,body.light .list-item,body.light td,body.light .qa-msg,body.light .chatbox .msg{border-bottom-color:#dfe9e2}
+body.light .notice{color:#3c6b52}
+body.light .field,body.light select.input,body.light input.input,body.light textarea.input,body.light .qa-input{background:#fbfdfc}
+body.light .cite-box,body.light .chatbox,body.light .preview,body.light .code-block{background:#f4f8f5;border-color:var(--border)}
+body.light .preview{color:#4a6455}body.light .code-block{color:#0f7d4f}
+body.light .cat-chip{background:#f0f5f1}
+body.light .set-side{background:#f5f8f5;border-right-color:var(--border)}
+body.light .set-row .ctl input[type=text],body.light .set-row .ctl input[type=password],body.light .set-row .ctl input[type=number],body.light .set-row .ctl select{background:#fbfdfc}
+body.light .set-search{background:#fbfdfc}
+body.light .switch{background:#c3d2c8}body.light .switch:after{background:#ffffff}
+body.light .switch.on:after{background:#0a2b1a}
+body.light .progress{background:#dfe9e2}
+body.light .pill.warn{color:#8a5f14}
+body.light .pill.red,body.light .am-item.danger,body.light .am-item.danger svg,body.light .badge.risk{color:#b4453c}
+body.light .badge.restart{color:#8a6414}
+body.light .cite-chip{color:#22603f}
+body.light .engine-card .el{background:var(--accent-soft) !important;color:var(--accent) !important}
+body.light .modal-mask{background:rgba(30,48,38,.35)}
+body.light .toast{background:#eaf5ee;border-color:#bcdcc8;color:#1d4a33}
+body.light .qa-cite-toggle{border-color:#8fbfa2}
+body.light .qa-thumb i{background:#d7e4da;color:#182420}
+body.light .badge{background:#e4ece6;color:#5c7063}
+body.light .empty .ei{background:#e4ece6;color:#7c8f83}
+body.light .link,body.light .mini-link,body.light .mc-go,body.light .tdlink,body.light .pick-btn,body.light .link-btn,body.light .flow-arrow{color:#0f7d4f}
+body.light .loop-actions .mini-link:hover{color:#0a5c39}

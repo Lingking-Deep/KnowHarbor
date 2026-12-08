@@ -1,0 +1,1 @@
+"""业务服务层（阶段 3 起实现，对应 Go internal/application/service 的迁移目标）。"""

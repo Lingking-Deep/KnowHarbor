@@ -1,0 +1,1 @@
+"""RAG 编排层（阶段 3/4：调用 Go 检索能力 + Retrieval Gate）。"""

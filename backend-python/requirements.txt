@@ -1,0 +1,15 @@
+# WeKnora Python Backend - runtime dependencies
+# Every entry maps to real usage under app/; see README "Dependency notes".
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.7,<3.0
+pydantic-settings>=2.3,<3.0
+SQLAlchemy>=2.0,<2.1
+alembic>=1.13,<2.0
+psycopg[binary]>=3.2,<4.0
+redis>=5.0,<7.0
+httpx>=0.27,<1.0
+bcrypt>=4.1,<5.0
+PyJWT>=2.8,<3.0
+# B2b 异步任务基础设施（ARQ，async-native Redis 队列；B2a §2.2 ADR-001）
+arq>=0.26,<0.29

@@ -1,0 +1,77 @@
+/* ---------- 组件框按内容分配宽度（不随面板/屏幕拉满，消除尾部大片空白） ---------- */
+section.set-panel>.set-list,section.set-panel>.empty,section.set-panel>.banner,
+section.set-panel>.engine-grid,section.set-panel>.engine-list,section.set-panel>.model-list,section.set-panel>.stat-grid{max-width:800px}
+section.set-panel[data-panel="members"] .card.table-wrap,
+section.set-panel[data-panel="system"] .set-tabpane .card.table-wrap{max-width:800px}
+.set-row .ld{max-width:440px}
+.set-row .ctl{min-width:150px}
+.toolrow .set-search{width:220px}
+
+/* ---------- 空状态 / 错误状态 / 上传进度（冻结件未覆盖，沿用冻结件变量与圆角） ---------- */
+.empty-state{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;
+  padding:44px 20px;text-align:center;color:var(--text3);
+  border:1px dashed var(--border2);border-radius:12px;background:rgba(31,160,106,.03);
+}
+.empty-state .es-ico{
+  width:46px;height:46px;border-radius:12px;background:var(--panel3);color:var(--text3);
+  display:grid;place-items:center;
+}
+.empty-state .es-ico svg{width:22px;height:22px;stroke:currentColor;stroke-width:1.5;fill:none}
+.empty-state h4{margin:0;font-size:calc(14px + var(--fs,0px));color:var(--text2);font-weight:600}
+.empty-state p{margin:0;font-size:calc(12px + var(--fs,0px));color:var(--text3);max-width:420px;line-height:1.6}
+.empty-state .es-act{margin-top:4px}
+
+.error-state{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;
+  padding:40px 20px;text-align:center;
+  border:1px solid rgba(224,107,96,.3);border-radius:12px;background:rgba(224,107,96,.07);
+}
+.error-state .er-ico{
+  width:46px;height:46px;border-radius:12px;background:rgba(224,107,96,.14);color:#ef8b82;
+  display:grid;place-items:center;
+}
+.error-state .er-ico svg{width:22px;height:22px;stroke:currentColor;stroke-width:1.7;fill:none}
+.error-state h4{margin:0;font-size:calc(14px + var(--fs,0px));color:#ef8b82;font-weight:600}
+.error-state p{margin:0;font-size:calc(12px + var(--fs,0px));color:var(--text2);max-width:480px;line-height:1.6}
+.error-state .er-detail{
+  font-family:var(--mono);font-size:calc(11px + var(--fs,0px));color:var(--text3);
+  background:#0a150f;border:1px solid var(--border);border-radius:8px;
+  padding:8px 11px;max-width:100%;word-break:break-all;text-align:left;
+}
+.error-state .er-act{margin-top:4px;display:flex;gap:9px;flex-wrap:wrap;justify-content:center}
+
+.upload-progress{margin:10px 0;padding:10px 12px;border:1px solid var(--border);border-radius:9px;background:var(--panel2)}
+.upload-progress .up-head{display:flex;align-items:center;gap:10px;margin-bottom:7px}
+.upload-progress .up-name{
+  flex:1;min-width:0;font-size:calc(12.5px + var(--fs,0px));color:var(--text);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.upload-progress .up-pct{
+  flex:none;font-size:calc(12px + var(--fs,0px));color:var(--accent2);
+  font-family:var(--mono);font-weight:600;
+}
+.upload-progress .up-bar{height:5px;border-radius:5px;background:#1e3327;overflow:hidden}
+.upload-progress .up-bar i{
+  display:block;height:100%;background:var(--accent);border-radius:5px;
+  transition:width .22s ease-out;
+}
+.upload-progress .up-meta{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  margin-top:6px;font-size:calc(11px + var(--fs,0px));color:var(--text3);
+}
+.upload-progress.done .up-bar i{background:var(--accent2)}
+.upload-progress.done .up-pct{color:var(--accent2)}
+.upload-progress.failed{border-color:rgba(224,107,96,.3);background:rgba(224,107,96,.07)}
+.upload-progress.failed .up-bar i{background:var(--danger)}
+.upload-progress.failed .up-pct{color:#ef8b82}
+
+/* 浅色主题下的三态覆写，保证浅底可读 */
+body.light .empty-state{background:rgba(23,138,89,.04);border-color:#b9d3c2}
+body.light .empty-state .es-ico{background:#e4ece6;color:#7c8f83}
+body.light .error-state{background:rgba(180,69,60,.06);border-color:#e0b4b0}
+body.light .error-state h4{color:#b4453c}
+body.light .error-state .er-ico{background:rgba(180,69,60,.12);color:#b4453c}
+body.light .error-state .er-detail{background:#f4f8f5;border-color:var(--border);color:#5c7063}
+body.light .upload-progress{background:#f4f7f4}
+body.light .upload-progress .up-bar{background:#dfe9e2}

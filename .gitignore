@@ -1,0 +1,115 @@
+# =====================================================================
+# KnowHarbor（知港）· .gitignore
+# 目标：仓库只保留「源码 + 配置模板 + 必要文档」，
+#       排除运行数据、依赖、构建产物、调试产物、阶段性报告与一切凭据。
+# =====================================================================
+
+# ---------- 1. 凭据与本地配置（最高优先级） ----------
+.env
+.env.*
+!.env.example
+# 前端本地联调配置（含演示口令提示），只保留 .env.example
+frontend-vue/.env.development
+frontend-vue/.env.local
+frontend-vue/.env.*.local
+local.env.cmd
+!.local.env.cmd.example
+*.pem
+*.key
+*.crt
+*.pfx
+*.p12
+*_secret
+*_key
+!requirements*.txt
+
+# ---------- 2. 依赖与构建产物 ----------
+node_modules/
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# ---------- 3. 运行时数据 ----------
+# 后端 A 上传附件、后端 B 存储与 SQLite 库
+backend-python/data/uploads/
+backend-b/data/storage/
+backend-b/data/*.db
+backend-b/data/*.db-shm
+backend-b/data/*.db-wal
+backend-b/data/*.db-journal
+backend-b/data/*.bak-*
+backend-b/var/
+# 演示语料（案件库 / 法律文献）——体积大且非代码，按需自行准备
+案件库/
+法律文献/
+
+# ---------- 4. 调试与临时产物 ----------
+.run/
+.profile-parity/
+*.log
+logs/
+tmp/
+temp/
+*.pid
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+!.vscode/extensions.json
+
+# 浏览器自动化残留
+frontend-vue/tools/audit/
+frontend-vue/tools/parity/
+
+# 脚本输出与备份
+backend-python/scripts/out/
+out/
+coverage/
+
+# ---------- 5. nginx 便携版二进制 ----------
+# 只保留 .conf 配置；可执行文件与官方文档不入库
+nginx-isolated/bin/
+nginx-isolated/logs/
+nginx-isolated/temp/
+
+# ---------- 6. 备份文件 ----------
+*.bak
+*.bak-*
+*.orig
+*~
+*.rej
+
+# ---------- 7. 阶段性报告与任务书（非项目交付物） ----------
+WORKBUDDY_*.md
+*_REPORT.md
+*_REPORT.txt
+FINAL_REPORT*.md
+HANDOFF*.md
+FIX_LIST*.md
+SELF_CHECK_REPORT.md
+PHASE_REPORT.md
+SETTINGS_*.md
+# AI 协作约束与目录地图：含本机绝对路径与上游来源说明
+AGENTS.md
+PROJECT_MAP.md
+# 演示手册：含本机路径与演示口令
+DEMO_RUNBOOK.md
+# 基线哈希：验收过程产物
+BASELINE_HASHES.json
+# 对齐截图与参考页：体积大且含上游引用
+docs/parity/
+docs/review/
+docs/reference/
+backend-b/openapi/*_REPORT.md
