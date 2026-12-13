@@ -12,9 +12,11 @@
  * 设计要点：
  *   1. token 与 user 同时写 localStorage（见 api/httpA 的 setToken），刷新后可恢复；
  *   2. bootstrap() 是刷新时恢复登录态的唯一入口，必须做并发去重
- *      （路由守卫、App 挂载、组件初始化可能同时触发）；
+ *      （路由守卫、App 挂载、组件初始化可能同时触发);
  *   3. 任何情况下 bootstrap 都要把 bootstrapped 置 true，否则守卫会死循环等待；
- *   4. 「有 token 有 user」即视为已登录 —— 刷新不掉线。
+ *   4. 「有 token 有 user」即视为已登录 —— 刷新不掉线；
+ *   5. **2026-12-09**：refresh_token 一并持久化；bootstrap 会真实校验一次令牌，
+ *      并监听全局未授权事件（httpA/httpB 续期失败时派发），统一跳登录页。
  */
 import { defineStore } from 'pinia'
 import { login as apiLogin, logout as apiLogout, fetchMe } from '@/api/auth'
@@ -22,7 +24,9 @@ import {
   clearToken as clearPersistedToken,
   getStoredUser,
   setToken as persistToken,
-  TOKEN_STORAGE_KEY
+  requestA,
+  TOKEN_STORAGE_KEY,
+  UNAUTHORIZED_EVENT
 } from '@/api/httpA'
 import type { LoginData, LoginUser } from '@/types/contracts'
 
@@ -48,6 +52,8 @@ interface AuthState {
   bootstrapped: boolean
   /** 登录请求进行中 */
   loading: boolean
+  /** 令牌失效提示（由未授权事件写入，登录页可展示） */
+  sessionExpired: boolean
 }
 
 export const useAuthStore = defineStore('auth', {
@@ -55,7 +61,8 @@ export const useAuthStore = defineStore('auth', {
     token: readToken(),
     user: null,
     bootstrapped: false,
-    loading: false
+    loading: false,
+    sessionExpired: false
   }),
 
   getters: {
@@ -77,10 +84,10 @@ export const useAuthStore = defineStore('auth', {
      * 写入登录态（token + user 一并落 localStorage）。
      * 传空 token 等价于清除，token 与 user 同时清掉，避免半登录态。
      */
-    setToken(token: string, user?: LoginUser | null): void {
+    setToken(token: string, user?: LoginUser | null, refreshToken?: string): void {
       this.token = token
       this.user = token ? user ?? null : null
-      persistToken(token, token ? user ?? null : null)
+      persistToken(token, token ? user ?? null : null, refreshToken)
     },
 
     /** 写入当前用户。 */
@@ -97,8 +104,10 @@ export const useAuthStore = defineStore('auth', {
       this.loading = true
       try {
         const res = await apiLogin({ email, password })
-        this.setToken(res.access_token, res.user)
+        // 2026-12-09：refresh_token 必须一起落盘，否则令牌一过期就彻底掉线。
+        this.setToken(res.access_token, res.user, res.refresh_token)
         this.bootstrapped = true
+        this.sessionExpired = false
         // 登录后允许下一次 bootstrap 重新恢复（例如换号登录）
         bootPromise = null
         return res
@@ -116,6 +125,7 @@ export const useAuthStore = defineStore('auth', {
       this.token = ''
       this.user = null
       this.bootstrapped = true
+      this.sessionExpired = false
       bootPromise = null
       try {
         await apiLogout()
@@ -125,9 +135,26 @@ export const useAuthStore = defineStore('auth', {
     },
 
     /**
+     * 令牌彻底失效时由全局未授权事件调用：清凭据 + 打标记，
+     * 路由守卫会把用户送回登录页。
+     */
+    forceExpire(): void {
+      clearPersistedToken()
+      this.token = ''
+      this.user = null
+      this.bootstrapped = true
+      this.sessionExpired = true
+      bootPromise = null
+    },
+
+    /**
      * 启动恢复：刷新页面后静默恢复登录态。
      *
-     * 契约没有 `/auth/me`，只能读本地保存的登录用户（A-01 的返回结果）。
+     * 契约没有 `/auth/me`，本地用户信息只是「上次登录的快照」。
+     * 2026-12-09 起改为**真实校验一次令牌**（`GET /auth/validate`）：
+     *   - 令牌有效 → 保留登录态；
+     *   - 令牌过期 → httpA 拦截器会自动续期；续期成功则继续；
+     *   - 续期失败 → 拦截器已清凭据并广播未授权事件，这里只需清 state。
      * 并发去重：多个守卫/组件同时调用时复用同一个 Promise。
      * 无论结果如何，最终都把 bootstrapped 置 true —— 否则路由守卫会无限等待。
      */
@@ -143,13 +170,17 @@ export const useAuthStore = defineStore('auth', {
           return
         }
         try {
-          // 契约无 /auth/me：从本地恢复登录用户
+          // 先用本地快照兜底，避免校验期间界面闪烁成「未登录」
           this.user = fetchMe() ?? getStoredUser()
-          // 有 token 但本地没有用户信息：清掉 token，避免假登录态
           if (!this.user) {
+            // 有 token 但本地没有用户信息：清掉 token，避免假登录态
             this.setToken('')
+            return
           }
+          // 真实校验：令牌过期时 httpA 会自动续期，续期失败会清凭据 + 广播事件
+          await requestA({ url: '/v1/auth/validate', method: 'GET' })
         } catch {
+          // 校验/续期均失败：清掉半登录态，交由路由守卫跳登录页
           this.setToken('')
         } finally {
           this.bootstrapped = true
@@ -162,6 +193,18 @@ export const useAuthStore = defineStore('auth', {
         // 释放槽位：允许后续（如重新登录后）再次发起恢复
         bootPromise = null
       }
+    },
+
+    /**
+     * 监听全局未授权事件（httpA / httpB 续期失败时派发）。
+     * 返回解绑函数，供调用方（如 App 根组件）清理。
+     */
+    bindUnauthorizedListener(): () => void {
+      const handler = (): void => {
+        this.forceExpire()
+      }
+      window.addEventListener(UNAUTHORIZED_EVENT, handler)
+      return () => window.removeEventListener(UNAUTHORIZED_EVENT, handler)
     }
   }
 })

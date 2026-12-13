@@ -445,6 +445,12 @@ async def login(session: AsyncSession, settings: Settings, email: str, password:
         # 于是登录 200 但前端存不到令牌、不跳转。这里补纯增量别名，不改既有字段。
         "access_token": access_token,
         "refresh_token": refresh_token,
+        # 2026-12-09 补齐：前端 LoginData 契约里有 token_type / expires_in，
+        # 后端此前没给，前端拿不到过期时间、无法做"临期主动续期"。
+        # 纯增量字段，不影响任何既有消费方。
+        "token_type": "Bearer",
+        "expires_in": int(settings.access_token_ttl_seconds),
+        "refresh_expires_in": int(settings.refresh_token_ttl_seconds),
     }
 
 
@@ -507,6 +513,10 @@ async def refresh(session: AsyncSession, settings: Settings, refresh_token_strin
         "message": "Token refreshed successfully",
         "access_token": access_token,
         "refresh_token": new_refresh_token,
+        # 2026-12-09 补齐：与 login 同构，给前端续期后刷新本地过期时间。
+        "token_type": "Bearer",
+        "expires_in": int(settings.access_token_ttl_seconds),
+        "refresh_expires_in": int(settings.refresh_token_ttl_seconds),
     }
 
 

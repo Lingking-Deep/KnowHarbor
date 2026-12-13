@@ -20,6 +20,7 @@ import { t } from '@/i18n'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { createSpace, deleteSpace, getSpace, listSpaceMembers, listSpaces, renameSpace } from '@/api/spaces'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import type {
   DocStatus,
   DocumentModel,
@@ -70,6 +71,8 @@ function roleLabel(role: SpaceSummary['role']): string {
   switch (role) {
     case 'owner':
       return '所有者'
+    case 'manager':
+      return '可管理'
     case 'editor':
       return '可编辑'
     case 'viewer':
@@ -225,8 +228,12 @@ const totalChunks = computed<number>(() =>
  * ========================================================================== */
 const canWrite = computed<boolean>(() => spaces.value.some((s) => s.role !== 'viewer'))
 const writeTip = computed<string>(() =>
-  canWrite.value ? '' : '当前账号在该空间只有查看权限（viewer），新建/改名/归档需要编辑权限'
+  canWrite.value ? '' : '当前账号在所有空间都只有查看权限（viewer），新建空间需要编辑权限'
 )
+/** 2026-12-12 H5-2：改名 / 删除需要空间 manager（工作空间 owner 显示为 owner），与后端 A-22 / A-23 门禁对齐 */
+function canManage(s: SpaceSummary): boolean {
+  return s.role === 'owner' || s.role === 'manager'
+}
 const createOpen = ref<boolean>(false)
 const createName = ref<string>('')
 const createDesc = ref<string>('')
@@ -260,7 +267,7 @@ async function submitCreate(): Promise<void> {
 }
 
 async function rename(s: SpaceSummary): Promise<void> {
-  if (s.role === 'viewer') return
+  if (!canManage(s)) return
   const next = window.prompt('新的空间名称', s.name)
   if (!next || !next.trim() || next.trim() === s.name) return
   try {
@@ -271,9 +278,21 @@ async function rename(s: SpaceSummary): Promise<void> {
   }
 }
 
-async function archive(s: SpaceSummary): Promise<void> {
-  if (s.role === 'viewer') return
-  if (!window.confirm(`归档空间「${s.name}」？归档后可调用还原接口恢复。`)) return
+/** 待确认删除的空间；非空时弹出居中确认框。 */
+const confirmSpace = ref<SpaceSummary | null>(null)
+
+function archive(s: SpaceSummary): void {
+  if (!canManage(s)) return
+  // 2026-12-10：改为项目内的居中确认弹窗（原生 confirm 会画在页面顶部、颜色不受主题控制）。
+  // 这个动作在实现上是「软删空间 + 物理删除其下全部文档与分片」，后端也没有还原接口，
+  // 所以必须如实告知不可恢复，不能再说成「归档后可调用还原接口恢复」。
+  confirmSpace.value = s
+}
+
+async function doArchive(): Promise<void> {
+  const s = confirmSpace.value
+  if (!s) return
+  confirmSpace.value = null
   try {
     await deleteSpace(s.space_id, { mode: 'archive' })
     await loadSpaces()
@@ -338,21 +357,22 @@ async function archive(s: SpaceSummary): Promise<void> {
         <h4>{{ s.name }}</h4>
         <p>{{ s.description || s.purpose || '暂无用途说明' }}</p>
         <!-- 与设计源同构：.row 里只有「份资料 + 状态 pill」，下面就一个「进入空间」。
-             改名 / 归档 收进同一行的 mini-link，避免把卡片撑高（参考卡高 263px）。 -->
+             改名 / 删除 收进同一行的 mini-link，避免把卡片撑高（参考卡高 263px）。 -->
         <div class="row">
           <b>{{ s.doc_count }} 份资料</b>
           <span style="display: flex; align-items: center; gap: 10px">
             <span
-              v-if="s.role !== 'viewer'"
+              v-if="canManage(s)"
               class="mini-link"
               :title="`角色：${roleLabel(s.role)} · 创建于 ${s.created_at}`"
               @click.stop="rename(s)"
             >改名</span>
             <span
-              v-if="s.role !== 'viewer'"
+              v-if="canManage(s)"
               class="mini-link"
+              title="永久删除该空间及其中全部资料，不可恢复"
               @click.stop="archive(s)"
-            >归档</span>
+            >删除</span>
             <span class="pill" :class="cardBadge(s).cls">{{ cardBadge(s).text }}</span>
           </span>
         </div>
@@ -484,6 +504,17 @@ async function archive(s: SpaceSummary): Promise<void> {
         </div>
       </div>
     </div>
+
+    <!-- 删除空间：居中确认弹窗，配色跟随主题（深色墨绿 / 浅色白） -->
+    <ConfirmDialog
+      :open="confirmSpace !== null"
+      title="删除空间"
+      :message="`即将删除空间「${confirmSpace?.name || ''}」。\n\n该空间及其中的全部资料（文档与检索分片）会被永久删除，删除后无法恢复。`"
+      confirm-text="确认删除"
+      danger
+      @confirm="doArchive"
+      @cancel="confirmSpace = null"
+    />
   </section>
 </template>
 

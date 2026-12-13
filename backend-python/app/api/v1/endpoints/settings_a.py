@@ -78,6 +78,17 @@ def _require_manager(principal: AuthPrincipal) -> None:
         raise forbidden("仅空间 Owner / 管理员可修改设置")
 
 
+def _require_platform_admin(principal: AuthPrincipal) -> None:
+    """全平台共用设置的写门禁（2026-12-12 审查修复 S2）。
+
+    system_settings / settings_parsers 只按 key 存、不分租户，任一租户的 Owner/Admin
+    改了就影响全平台（包括默认对话模型的请求发往哪里），因此只允许系统管理员写。
+    按租户存储的设置（成员、存储引擎、API Key）仍用 _require_manager。
+    """
+    if not bool((principal.user or {}).get("is_system_admin")):
+        raise forbidden("该设置对全平台生效，仅系统管理员可修改")
+
+
 def _ok(data: Any) -> dict[str, Any]:
     return {"success": True, "data": data}
 
@@ -109,6 +120,7 @@ async def put_general(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    _require_platform_admin(principal)
     data = await store.merged(session, store.KEY_GENERAL, store.GENERAL_DEFAULT)
     for key, raw in (payload or {}).items():
         if key not in store.GENERAL_DEFAULT:
@@ -740,7 +752,7 @@ async def put_defaults(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    _require_manager(principal)
+    _require_platform_admin(principal)
     tid = int(principal.tenant_id)
     values = await store.merged(session, store.KEY_DEFAULTS, store.DEFAULTS_DEFAULT)
     items = await _model_rows(session, tid)
@@ -870,7 +882,7 @@ async def put_vector(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    _require_manager(principal)
+    _require_platform_admin(principal)
     values = await store.merged(session, store.KEY_VECTOR, store.VECTOR_DEFAULT)
     for key in ("engine", "collection", "metric"):
         if key in (payload or {}):
@@ -911,7 +923,7 @@ async def put_rerank(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    _require_manager(principal)
+    _require_platform_admin(principal)
     values = await store.merged(session, store.KEY_RERANK, store.RERANK_DEFAULT)
     if "enabled" in (payload or {}):
         values["enabled"] = bool(payload.get("enabled"))
@@ -956,7 +968,7 @@ async def put_vision(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    _require_manager(principal)
+    _require_platform_admin(principal)
     values = await store.merged(session, store.KEY_VISION, store.VISION_DEFAULT)
     if "model" in (payload or {}):
         values["model"] = str(payload.get("model") or "").strip()
@@ -1028,7 +1040,7 @@ async def post_parser(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    _require_manager(principal)
+    _require_platform_admin(principal)
     await store.ensure_schema(session)
     pid = str((payload or {}).get("id") or "").strip().lower()
     if not _PARSER_ID_RE.match(pid):
@@ -1062,7 +1074,7 @@ async def patch_parser(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    _require_manager(principal)
+    _require_platform_admin(principal)
     await store.ensure_schema(session)
     row = (
         await session.execute(
@@ -1117,7 +1129,7 @@ async def delete_parser(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    _require_manager(principal)
+    _require_platform_admin(principal)
     await store.ensure_schema(session)
     items = await store.list_parsers(session)
     if not any(i["id"] == parser_id for i in items):
@@ -1143,7 +1155,7 @@ async def put_parsers(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    _require_manager(principal)
+    _require_platform_admin(principal)
     await store.ensure_schema(session)
     parser_id = str((payload or {}).get("parser") or "").strip()
     items = {i["id"]: i for i in await store.list_parsers(session)}
@@ -1264,7 +1276,7 @@ async def put_system(
     `auth_service` 读的是 `auth.registration_mode` 原始文本，所以这里用 `write_raw`，
     写成 JSON 会带上引号导致联动失败。
     """
-    _require_manager(principal)
+    _require_platform_admin(principal)
     body = payload or {}
     values = await store.merged(session, store.KEY_SYSTEM, store.SYSTEM_DEFAULT)
 

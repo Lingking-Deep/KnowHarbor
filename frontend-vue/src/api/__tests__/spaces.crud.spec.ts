@@ -1,5 +1,5 @@
 /**
- * 空间 CRUD 与单文档删除的 API 层单测（A-21 ~ A-25）。
+ * 空间 CRUD 与单文档删除的 API 层单测（A-21 ~ A-24；A-25 restore 后端未实现，2026-12-12 H5-3 已移除）。
  *
  * 只测"请求怎么发"：URL、方法、参数、请求体，以及 409/403 的 detail 经
  * `errorDetail.normalizeDetail` 归一后的可读信息。不触发真实网络。
@@ -13,8 +13,7 @@ import {
   createSpace,
   deleteDocument,
   deleteSpace,
-  renameSpace,
-  restoreSpace
+  renameSpace
 } from '@/api/spaces'
 
 let captured: AxiosRequestConfig[] = []
@@ -82,7 +81,7 @@ describe('A-21 / A-22 空间新建与改名', () => {
   })
 })
 
-describe('A-23 / A-25 空间删除与还原', () => {
+describe('A-23 空间删除', () => {
   it('deleteSpace 默认 mode=archive，purge 时附带 force=true', async () => {
     httpA.defaults.adapter = respond(200, {
       code: 0,
@@ -100,23 +99,10 @@ describe('A-23 / A-25 空间删除与还原', () => {
     await deleteSpace(8, { mode: 'purge', force: true })
     expect(captured[0].params).toEqual({ mode: 'purge', force: true })
   })
-
-  it('restoreSpace 打 POST /v1/spaces/{id}/restore', async () => {
-    httpA.defaults.adapter = respond(200, {
-      code: 0,
-      message: 'ok',
-      data: { space_id: 9, restored: true },
-      request_id: 'req_4'
-    })
-    const res = await restoreSpace(9)
-    expect(res.restored).toBe(true)
-    expect(captured[0].method).toBe('post')
-    expect(captured[0].url).toBe('/v1/spaces/9/restore')
-  })
 })
 
 describe('A-24 单文档删除', () => {
-  it('deleteDocument 打 DELETE /v1/documents/{id} 并返回删除的片段数', async () => {
+  it('deleteDocument 打 DELETE /v1/knowledge/{id} 并返回删除的片段数', async () => {
     httpA.defaults.adapter = respond(200, {
       code: 0,
       message: 'ok',
@@ -126,6 +112,6 @@ describe('A-24 单文档删除', () => {
     const res = await deleteDocument('doc_1')
     expect(res.deleted_chunks).toBe(3)
     expect(captured[0].method).toBe('delete')
-    expect(captured[0].url).toBe('/v1/documents/doc_1')
+    expect(captured[0].url).toBe('/v1/knowledge/doc_1')
   })
 })

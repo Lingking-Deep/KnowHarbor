@@ -15,7 +15,7 @@
  *    也没有 `GET /spaces/{id}/documents` 与 `POST /spaces`。
  *    空间内文档列表通过 A-03 空间详情的 `documents` 字段返回。
  */
-import { requestA } from './httpA'
+import { getToken, requestA } from './httpA'
 import { toUiStatus, toUiTaskStatus, withUiStatus } from './status'
 import type {
   DocumentDetailData,
@@ -117,7 +117,13 @@ export function reparseDocument(
   })
 }
 
-/** 便捷：轮询解析状态直到 ready / failed。供页面在页签内展示进度用。 */
+/**
+ * 便捷：轮询解析状态直到终止态。供页面在页签内展示进度用。
+ * 2026-12-12 H5-2：后端 A 的成功值是 parsed（ready 为历史别名），两者都算成功终止；
+ * failed 立即终止；其余状态继续轮询，超时返回最后一次状态（不 reject）。
+ */
+const PARSE_TERMINAL: ReadonlySet<string> = new Set(['parsed', 'ready', 'failed'])
+
 export async function waitForParsed(
   documentId: string,
   options: { intervalMs?: number; timeoutMs?: number } = {}
@@ -125,7 +131,7 @@ export async function waitForParsed(
   const interval = options.intervalMs ?? 1500
   const deadline = Date.now() + (options.timeoutMs ?? 120_000)
   let last = await getParseStatus(documentId)
-  while (last.status !== 'ready' && last.status !== 'failed') {
+  while (!PARSE_TERMINAL.has(String(last.status))) {
     if (Date.now() > deadline) return last
     await new Promise((resolve) => setTimeout(resolve, interval))
     last = await getParseStatus(documentId)
@@ -139,12 +145,11 @@ export function documentsOfSpace(detail: SpaceDetailData): DocumentModel[] {
 }
 
 /* ==========================================================================
- * A-21 ~ A-25（空间 CRUD 与单文档删除）
+ * A-21 ~ A-24（空间 CRUD 与单文档删除；A-25 restore 后端未实现，2026-12-12 H5-3 已移除前端调用）
  *   A-21 POST    /v1/spaces                       新建空间
  *   A-22 PATCH   /v1/spaces/{space_id}            改名/改描述
  *   A-23 DELETE  /v1/spaces/{space_id}?mode=…     删除（archive 默认 / purge 需 force）
- *   A-24 DELETE  /v1/documents/{document_id}      删除单文档（解析中 409）
- *   A-25 POST    /v1/spaces/{space_id}/restore    还原已归档空间
+ *   A-24 DELETE  /v1/knowledge/{document_id}      删除单文档（解析中 409；/v1/documents/{id} 只挂 GET）
  * ========================================================================== */
 
 export interface SpaceMutationResult {
@@ -191,14 +196,6 @@ export function deleteSpace(
   })
 }
 
-/** A-25 还原已归档空间 */
-export function restoreSpace(spaceId: number | string): Promise<SpaceMutationResult> {
-  return requestA<SpaceMutationResult>({
-    url: `/v1/spaces/${encodeURIComponent(String(spaceId))}/restore`,
-    method: 'POST'
-  })
-}
-
 export interface DocumentDeleteResult {
   document_id: string
   deleted_chunks: number
@@ -210,6 +207,61 @@ export function deleteDocument(documentId: string): Promise<DocumentDeleteResult
     url: `/v1/knowledge/${encodeURIComponent(documentId)}`,
     method: 'DELETE'
   })
+}
+
+/** 文档正文（解析后全文）。2026-12-10 新增：供空间内「查看」使用。 */
+export interface DocumentContent {
+  document_id: string
+  space_id: string
+  name: string
+  file_type: string
+  size: number
+  status: string
+  chunk_count: number
+  chars: number
+  text: string
+}
+
+export function getDocumentContent(documentId: string): Promise<DocumentContent> {
+  return requestA<DocumentContent>({
+    url: `/v1/documents/${encodeURIComponent(documentId)}/content`,
+    method: 'GET'
+  })
+}
+
+/** 原文件下载地址（相对路径）——下载后用本地程序打开原始文档。 */
+export function documentRawUrl(documentId: string): string {
+  return `/v1/documents/${encodeURIComponent(documentId)}/raw`
+}
+
+/**
+ * 下载原文件（2026-12-10）。
+ *
+ * 为什么不用 requestA：下载返回的是二进制，会走 JSON 拦截器把 blob 解坏；
+ * 这里直接 fetch，自己带 Bearer 头，拿到 blob 后交给浏览器另存为。
+ */
+export async function downloadDocumentRaw(
+  documentId: string,
+  fileName: string
+): Promise<void> {
+  const base = (import.meta.env.VITE_API_A_BASE as string | undefined) || '/api'
+  const normalizedBase = base.endsWith('/') ? base.slice(0, -1) : base
+  const token = getToken()
+  const res = await fetch(`${normalizedBase}${documentRawUrl(documentId)}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {}
+  })
+  if (!res.ok) {
+    throw new Error(`下载失败（HTTP ${res.status}）`)
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = fileName || 'document'
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  URL.revokeObjectURL(url)
 }
 
 export type { ParserKind }

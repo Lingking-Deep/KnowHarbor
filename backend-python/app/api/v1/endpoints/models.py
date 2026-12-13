@@ -47,11 +47,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.gotime import go_time
-from app.core.exceptions import bad_request, conflict, not_found
+from app.core.exceptions import bad_request, conflict, forbidden, not_found
 from app.core.responses import success_body
 from app.db.session import get_session
 from app.middleware.auth import AuthPrincipal, get_principal
 from app.services.auth_service import ROLE_ADMIN, ROLE_LEVEL
+from app.services.model_endpoint_guard import allowed_hosts, is_allowed_url
 
 router = APIRouter(prefix="/models", tags=["模型"])
 
@@ -344,6 +345,13 @@ def _normalize_base_url(raw: str, provider: str) -> str:
         return _PROVIDER_DEFAULT_BASE.get(provider, "")
     if not value.startswith(("http://", "https://")):
         raise bad_request("Base URL 必须以 http:// 或 https:// 开头")
+    # 2026-12-12 审查修复 S1：平台密钥会随请求发往该地址，主机必须在白名单内
+    if not is_allowed_url(value):
+        raise bad_request(
+            "Base URL 的主机不在允许列表内（允许："
+            + "、".join(sorted(allowed_hosts()))
+            + "）；如需新增请由运维配置环境变量 KH_MODEL_HOST_ALLOWLIST"
+        )
     return value
 
 
@@ -351,6 +359,21 @@ def _validate_type(value: str) -> str:
     if value not in _MODEL_TYPES:
         raise bad_request("模型类型只能是 chat / embedding / rerank / vision")
     return value
+
+
+def _require_model_admin(principal: AuthPrincipal) -> None:
+    """模型写操作与连通性测试仅限 Admin(30) 及以上（2026-12-12 审查修复 S1）。
+
+    这些接口会改动「密钥发往哪里」或直接带密钥发请求，不能对 Viewer / Contributor 开放。
+    """
+    if not _can_view_integration(principal.role):
+        raise forbidden("仅工作空间 Owner / 管理员可管理模型")
+
+
+def _require_builtin_manageable(principal: AuthPrincipal, row: Any) -> None:
+    """内置模型被全平台共用，只允许系统管理员改动（对齐 canManageBuiltin）。"""
+    if row["is_builtin"] and not bool((principal.user or {}).get("is_system_admin")):
+        raise forbidden("内置模型仅系统管理员可修改或删除")
 
 
 async def _load_model(session: AsyncSession, model_id: str, tenant_id: int) -> Any:
@@ -374,6 +397,7 @@ async def create_model(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    _require_model_admin(principal)
     body = payload or {}
     model_type = _validate_type(str(body.get("type") or "chat").strip())
     name = str(body.get("name") or "").strip()
@@ -442,8 +466,10 @@ async def update_model(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    _require_model_admin(principal)
     tid = int(principal.tenant_id)
     row = await _load_model(session, model_id, tid)
+    _require_builtin_manageable(principal, row)
     body = payload or {}
     params = dict(row["parameters"]) if isinstance(row["parameters"], dict) else {}
 
@@ -515,8 +541,10 @@ async def delete_model(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    _require_model_admin(principal)
     tid = int(principal.tenant_id)
-    await _load_model(session, model_id, tid)
+    row = await _load_model(session, model_id, tid)
+    _require_builtin_manageable(principal, row)
     # 软删除：不物理删行，避免破坏历史引用（铁律 7 的精神）
     await session.execute(
         text("UPDATE models SET deleted_at = now(), updated_at = now() WHERE id = :id AND tenant_id = :tid"),
@@ -537,6 +565,7 @@ async def test_model(
     失败**一律 200 + ok:false**，把原因写在 `reason` 里 —— 任务卡要求"不许 500"，
     因为 500 会被前端当成服务故障，而这里只是"这个模型连不上"。
     """
+    _require_model_admin(principal)
     row = await _load_model(session, model_id, int(principal.tenant_id))
     params = row["parameters"] if isinstance(row["parameters"], dict) else {}
     base_url = str(params.get("base_url") or "").rstrip("/")
@@ -544,6 +573,16 @@ async def test_model(
 
     if not base_url:
         return success_body({"ok": False, "model_id": model_id, "reason": "未配置 Base URL", "elapsed_ms": 0})
+    # 2026-12-12 审查修复 S1：库里可能有修复前写入的任意地址，发密钥前再判一次
+    if not is_allowed_url(base_url):
+        return success_body(
+            {
+                "ok": False,
+                "model_id": model_id,
+                "reason": "Base URL 的主机不在允许列表内，已拒绝发送密钥",
+                "elapsed_ms": 0,
+            }
+        )
     if not key:
         return success_body(
             {"ok": False, "model_id": model_id, "reason": "环境变量 DASHSCOPE_API_KEY 未配置", "elapsed_ms": 0}

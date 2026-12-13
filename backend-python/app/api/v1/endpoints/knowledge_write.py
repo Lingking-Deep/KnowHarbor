@@ -64,7 +64,7 @@ from app.services.kb_audit import record_kb_activity
 from app.services.kb_authorization import (
     KBAccessDenied,
     KBAccessNotFound,
-    require_kb_update_access,
+    require_kb_role_access,
 )
 
 logger = get_logger(__name__)
@@ -139,11 +139,23 @@ async def _dispatch_parse_to_go(settings: Settings, knowledge_id: str) -> tuple[
     return False, f"解析服务返回 HTTP {resp.status_code}"
 
 
-async def _load_knowledge_or_404(session: AsyncSession, knowledge_id: str) -> dict[str, Any]:
+async def _load_knowledge_or_404(
+    session: AsyncSession, knowledge_id: str, principal: AuthPrincipal
+) -> dict[str, Any]:
+    """按 id + 调用者租户取文档（2026-12-12 H5-2 补租户过滤）。
+
+    跨租户与不存在统一 404，不让调用者借状态码区分「别人的文档」与「没有这份文档」。
+    """
+    tenant_id = int(getattr(principal, "tenant_id", 0) or 0)
+    if tenant_id <= 0:
+        raise not_found("knowledge not found")
     row = (
         await session.execute(
-            text(f"SELECT {KNOWLEDGE_COLUMNS} FROM knowledges WHERE id = :id AND deleted_at IS NULL"),
-            {"id": knowledge_id},
+            text(
+                f"SELECT {KNOWLEDGE_COLUMNS} FROM knowledges "
+                "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL"
+            ),
+            {"id": knowledge_id, "tid": tenant_id},
         )
     ).mappings().first()
     if row is None:
@@ -154,9 +166,11 @@ async def _load_knowledge_or_404(session: AsyncSession, knowledge_id: str) -> di
 async def _require_doc_write(
     session: AsyncSession, principal: AuthPrincipal, row: dict[str, Any]
 ) -> dict[str, Any]:
-    """文档写门禁：KB 写授权 + 文档归属 KB 一致性。
+    """文档写门禁：空间 editor 授权 + 文档归属 KB 一致性。
 
-    `require_kb_update_access` 已覆盖 OwnedKBOrAdmin + KBAccessWrite 两层，
+    2026-12-12 H5-2：由 `require_kb_update_access` 换成 `require_kb_role_access(editor)`。
+    旧门禁的归属层（OwnedKBOrAdmin）会把「被授予 editor 但不是空间创建者」的成员拦成 403，
+    连自己刚上传的文档都删不掉；空间授权以 kb_members 为准（AGENTS.md §6）。
     这里额外确认文档确实属于该 KB（防止用 A 库的权限操作 B 库的文档 id）。
 
     另加一道角色门禁（13.docx 第 8 条）：viewer（仅查看）账号不得改/删文档。
@@ -167,11 +181,11 @@ async def _require_doc_write(
     if not kb_id:
         raise not_found("knowledge not found")
     try:
-        kb = await require_kb_update_access(session, principal, kb_id)
+        kb = await require_kb_role_access(session, principal, kb_id, "editor")
     except KBAccessNotFound:
         raise not_found("knowledge base not found") from None
     except KBAccessDenied:
-        raise forbidden("access denied") from None
+        raise forbidden("当前空间角色无权修改或删除该文档") from None
     # 文档租户必须与 KB 租户一致，否则是跨租户越权读到的脏行
     if int(row.get("tenant_id") or 0) != int(kb.get("tenant_id") or 0):
         logger.warning(
@@ -454,7 +468,7 @@ async def update_knowledge(
     关键语义：`description` 显式传空串 = 清空摘要，并把 summary_status 置 none；
     不传则保持原值。`title` 传空串视为"不改"（Go: `if knowledge.Title != ""`）。
     """
-    row = await _load_knowledge_or_404(session, knowledge_id)
+    row = await _load_knowledge_or_404(session, knowledge_id, principal)
     await _require_doc_write(session, principal, row)
 
     try:
@@ -542,7 +556,7 @@ async def delete_knowledge(
     **不**直接物理删除：chunks / 向量 / 文件的清理交给 worker，
     避免与正在运行的任务竞争同一批行。
     """
-    row = await _load_knowledge_or_404(session, knowledge_id)
+    row = await _load_knowledge_or_404(session, knowledge_id, principal)
     kb = await _require_doc_write(session, principal, row)
 
     # ── 无队列时的同步硬删除 ───────────────────────────────────────────
@@ -578,6 +592,16 @@ async def delete_knowledge(
                 candidate = _Path(file_path)
                 if candidate.is_file():
                     candidate.unlink()
+                # 2026-12-12 H5-2：上传目录形如 <root>/<tid>/<doc_id>/，文件删完把空目录也删掉，
+                # 否则每删一份文档就留下一个空目录（孤儿目录来源之一）。只删名字对得上的空目录。
+                parent = candidate.parent
+                if (
+                    parent.name == knowledge_id
+                    and parent.parent.name == str(row.get("tenant_id") or "")
+                    and parent.is_dir()
+                    and not any(parent.iterdir())
+                ):
+                    parent.rmdir()
             except Exception:  # noqa: BLE001
                 logger.warning(
                     "unlink knowledge file failed",
@@ -720,7 +744,7 @@ async def reparse_knowledge(
     只有已处理完成（或失败可重试）的文档可以重解析；正在 pending/processing
     时重复提交会造成同一文档两个解析任务并发写 chunks，因此拒绝。
     """
-    row = await _load_knowledge_or_404(session, knowledge_id)
+    row = await _load_knowledge_or_404(session, knowledge_id, principal)
     kb = await _require_doc_write(session, principal, row)
 
     current = (row.get("parse_status") or "").lower()
@@ -812,7 +836,7 @@ async def cancel_parse(
     session: AsyncSession = Depends(_write_session),
 ) -> JSONResponse:
     """对齐契约 CancelKnowledgeParse：把 pending/processing 的文档置为 cancelled。"""
-    row = await _load_knowledge_or_404(session, knowledge_id)
+    row = await _load_knowledge_or_404(session, knowledge_id, principal)
     await _require_doc_write(session, principal, row)
 
     current = (row.get("parse_status") or "").lower()
@@ -868,13 +892,19 @@ async def cancel_parse(
 async def _require_kb_write(
     session: AsyncSession, principal: AuthPrincipal, kb_id: str
 ) -> dict[str, Any]:
-    """KB 写门禁（对齐契约 OwnedKBOrAdmin + `KBAccessWrite`）。"""
+    """批量文档写门禁（batch-reparse / folder / batch-delete / move 共用）。
+
+    2026-12-12 H5-2：与 `_require_doc_write` 同口径 —— 工作空间 viewer 先拦，
+    再走 `require_kb_role_access(editor)`（去掉旧门禁的归属层）。
+    """
+    if (getattr(principal, "role", "") or "").lower() in ("viewer", "readonly", "read"):
+        raise forbidden("查看权限账号不能执行写操作")
     try:
-        return await require_kb_update_access(session, principal, kb_id)
+        return await require_kb_role_access(session, principal, kb_id, "editor")
     except KBAccessNotFound:
         raise not_found("knowledge base not found") from None
     except KBAccessDenied:
-        raise forbidden("access denied") from None
+        raise forbidden("当前空间角色无权操作该空间的文档") from None
 
 
 @router.post("/batch-reparse", summary="批量重解析", response_model=None)
@@ -1251,14 +1281,9 @@ async def move_knowledge(
         raise bad_request("knowledge_ids cannot be empty")
 
     caller_tenant = int(getattr(principal, "tenant_id", 0) or 0)
-    source_kb = await _load_kb_or_404(session, source_kb_id)
-    if int(source_kb["tenant_id"]) != caller_tenant:
-        raise forbidden("No permission to access source knowledge base")
+    # 2026-12-12 H5-2：存在性 / 租户 / 空间角色统一由 require_kb_role_access 判定，
+    # 跨租户与不存在一律 404（原先先查再比租户返回 403，可借此枚举他租户的 KB id）。
     source_kb = await _require_kb_write(session, principal, source_kb_id)
-
-    target_kb = await _load_kb_or_404(session, target_kb_id)
-    if int(target_kb["tenant_id"]) != caller_tenant:
-        raise forbidden("No permission to access target knowledge base")
     target_kb = await _require_kb_write(session, principal, target_kb_id)
 
     # 迁移兼容性：同 type、同 embedding 模型（否则旧向量在新库检索里对不上）
@@ -1342,22 +1367,6 @@ async def move_knowledge(
             "request_id": request_id_of(request),
         },
     )
-
-
-async def _load_kb_or_404(session: AsyncSession, kb_id: str) -> dict[str, Any]:
-    row = (
-        await session.execute(
-            text(
-                "SELECT id, tenant_id, type, name, embedding_model_id, summary_model_id, "
-                "vector_store_id, creator_id FROM knowledge_bases "
-                "WHERE id = :id AND deleted_at IS NULL LIMIT 1"
-            ),
-            {"id": kb_id},
-        )
-    ).mappings().first()
-    if row is None:
-        raise not_found("knowledge base not found")
-    return dict(row)
 
 
 def _settings_of(session: AsyncSession) -> Settings:

@@ -168,12 +168,22 @@ export interface LoginData {
   expires_in: number
   user: LoginUser
   spaces: SpaceSummary[]
+  /**
+   * 刷新令牌（2026-12-09 新增）。
+   * 后端 `/auth/login` 与 `/auth/refresh` 都返回该字段（默认 7 天有效），
+   * 前端必须落盘：access_token 默认 24h 过期，缺了它就无法自动续期，
+   * 表现为首页反复弹「数据加载失败」。
+   */
+  refresh_token?: string
 }
 
 /* ---------------------------------------------------------------- 5.2 知识空间 */
 
-/** 空间角色（合并稿 SpaceSummary.role 枚举）。 */
-export type SpaceRole = 'owner' | 'editor' | 'viewer'
+/**
+ * 空间角色（合并稿 SpaceSummary.role 枚举）。
+ * owner = 工作空间 owner（可见全部空间）；其余取 kb_members 授权角色 viewer/editor/manager。
+ */
+export type SpaceRole = 'owner' | 'manager' | 'editor' | 'viewer'
 
 /** 知识空间（合并稿 SpaceSummary）。space_id 是整数。 */
 export interface SpaceSummary {
@@ -343,6 +353,18 @@ export interface SearchData {
   /** 无命中时 true —— 前端据此显示空结果态 */
   empty: boolean
   took_ms: number
+  /**
+   * 本次检索所用的策略（后端回传，决定 `SearchItem.score` 的含义）。
+   *
+   * 2026-12-09 补：后端的 `score` 字段在不同策略下**语义不同**——
+   *   - `vector`           → 向量余弦相似度，0~1（实测 0.713243）
+   *   - `keyword`          → 关键词在片段内的命中次数，整数（实测 9.0 / 10.0）
+   *   - `keyword-fallback` → 同为命中次数
+   * 前端必须据此区分命名与单位，否则命中 9 次会被显示成「相似度 900.0%」。
+   */
+  strategy?: string
+  /** 排序加速实现（`numpy` / `python`），仅用于观测 */
+  accelerator?: string
 }
 
 /* ---------------------------------------------------------------- 5.5 问答 */
@@ -367,6 +389,12 @@ export interface CitationItem {
   /** 原文定位是否可用（不可用时前端不给「查看原文」链接） */
   locator_ok: boolean
   locator?: Record<string, unknown>
+  /**
+   * 答案是否真的引用了这条（2026-12-10）。
+   * 召回条数 ≠ 引用条数：检索固定返回 top_k 条，答案可能只用其中一条。
+   * 后端保留全部召回并逐条标注，前端据此区分「已引用」与「仅召回」。
+   */
+  cited?: boolean
 }
 
 /** A-11 会话引用（合并稿 CitationData）。 */

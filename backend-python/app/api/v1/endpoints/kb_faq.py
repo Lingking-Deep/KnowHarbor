@@ -52,7 +52,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.endpoints.kb_knowledge import _KNOWLEDGE_COLUMNS, _iso, _json_col
-from app.core.exceptions import AppError, ErrorCode, bad_request, not_found
+from app.core.exceptions import AppError, bad_request, not_found
 from app.core.logging import get_logger
 from app.db.session import get_session, get_write_session
 from app.middleware.auth import AuthPrincipal, get_principal
@@ -61,7 +61,7 @@ from app.services.kb_authorization import (
     KBAccessDenied,
     KBAccessNotFound,
     resolve_kb_access,
-    require_kb_update_access,
+    require_kb_role_access,
 )
 
 logger = get_logger(__name__)
@@ -83,6 +83,28 @@ _FAQ_CHUNK_COLUMNS = (
     "id, tenant_id, knowledge_base_id, knowledge_id, content, is_enabled, "
     "chunk_type, metadata, tag_id, flags, seq_id, created_at, updated_at"
 )
+
+# 对齐契约 upload_limit 的 1 MiB body 上限（与 kb_extras / kb_tags 一致）
+_FAQ_BODY_MAX_BYTES = 1 << 20
+
+
+async def _read_body(request: Request) -> dict[str, Any]:
+    """读取 JSON 对象请求体（2026-12-12 审查修复 H2：此前本模块调用了未定义的 _read_body）。
+
+    与 kb_extras._read_body 行为一致：超限 / 非 JSON / 非对象一律 400。
+    """
+    body = await request.body()
+    if len(body) > _FAQ_BODY_MAX_BYTES:
+        raise bad_request("request body is too large")
+    if not body:
+        return {}
+    try:
+        decoded = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise bad_request("Invalid request parameters") from None
+    if not isinstance(decoded, dict):
+        raise bad_request("Invalid request parameters")
+    return decoded
 
 
 async def _get_write_session_dep(request: Request):
@@ -122,18 +144,22 @@ async def _require_faq_kb(
     这里把两步合并，顺序保持一致（先授权后类型），因为先报 400 再报 403
     会把「这个 kb 存在且是 faq」这一信息泄露给无权调用者。
     """
+    from app.core.exceptions import forbidden
+
+    # 2026-12-12 H5-3：写路径换 require_kb_role_access(editor)（去掉旧门禁的归属层），
+    # 工作空间 viewer 先拦；读路径保持原样。
+    if write and (getattr(principal, "role", "") or "").lower() in ("viewer", "readonly", "read"):
+        raise forbidden("查看权限账号不能执行写操作")
     try:
         kb = (
-            await require_kb_update_access(session, principal, kb_id)
+            await require_kb_role_access(session, principal, kb_id, "editor")
             if write
             else await resolve_kb_access(session, principal, kb_id, required_role="viewer")
         )
     except KBAccessNotFound:
         raise not_found("知识库不存在") from None
     except KBAccessDenied:
-        from app.core.exceptions import forbidden
-
-        raise forbidden("access denied") from None
+        raise forbidden("当前空间角色无权执行该操作" if write else "access denied") from None
 
     if str(kb.get("type") or "") != "faq":
         raise bad_request("仅 FAQ 知识库支持该操作")

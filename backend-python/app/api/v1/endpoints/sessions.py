@@ -308,6 +308,69 @@ async def get_session_detail(
     return {"success": True, "data": _to_session(row)}
 
 
+@router.delete("/sessions/{session_id}", summary="删除会话（软删，级联软删消息）")
+async def delete_session(
+    session_id: str,
+    principal: AuthPrincipal = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """删除会话 —— 前端左栏每条的垃圾桶按钮调用。
+
+    ## 为什么必须有这个端点
+
+    前端此前只在 localStorage 里把条目过滤掉，数据库记录原封不动；
+    而页面挂载时 `syncConversationsFromServer()` 会以数据库为准补齐缺失项，
+    于是「删掉的对话刷新后又回来」。删除必须落到库里才算删掉。
+
+    ## 口径
+
+    - 只允许删调用者自己的会话（`tenant_id` + `user_id` 双重收窄）；
+      他人会话 / 跨租户 / 不存在，统一 404，避免探测；
+    - **软删除**（`deleted_at = now()`），与 kb_members / documents 的删除口径一致。
+      会话列表与历史消息查询都带 `deleted_at IS NULL`，删除后自然不再出现；
+    - 级联软删该会话下的 messages，避免留下孤儿消息；
+    - 幂等：会话已删除时按 404 处理（已是"不存在"的语义），不会误删他人数据。
+    """
+    if not session_id:
+        raise bad_request("invalid session id")
+
+    owner = (
+        await session.execute(
+            text(
+                "SELECT id FROM sessions WHERE id = :id AND tenant_id = :tenant_id "
+                "AND user_id = :user_id AND deleted_at IS NULL LIMIT 1"
+            ),
+            {
+                "id": session_id,
+                "tenant_id": int(principal.tenant_id),
+                "user_id": principal.user["id"],
+            },
+        )
+    ).mappings().first()
+    if owner is None:
+        # 跨租户 / 他人的会话 / 不存在 / 已删除，统一 404
+        raise not_found("session not found")
+
+    try:
+        await session.execute(
+            text("UPDATE sessions SET deleted_at = now(), updated_at = now() WHERE id = :id"),
+            {"id": session_id},
+        )
+        await session.execute(
+            text(
+                "UPDATE messages SET deleted_at = now() "
+                "WHERE session_id = :id AND deleted_at IS NULL"
+            ),
+            {"id": session_id},
+        )
+        await session.commit()
+    except Exception:  # noqa: BLE001
+        await session.rollback()
+        raise
+
+    return {"success": True, "message": "Session deleted", "data": {"id": session_id}}
+
+
 @router.get("/sessions/{session_id}/messages", summary="会话历史消息（回放）")
 @router.get("/messages/{session_id}/load", summary="加载会话消息")
 async def load_messages(

@@ -86,7 +86,10 @@ export function pollUploadUntilSettled(
       try {
         const res = await getUploadStatus(documentId)
         onTick(res)
-        if (res.status === 'ready' || res.status === 'failed') {
+        // 终态判定必须包含 'parsed'：后端 parse_status 映射出来的成功态就是
+        // parsed（见后端 _status_of），只认 'ready' 会让轮询一直转到超时，
+        // 明明解析成功却被标记成失败。
+        if (res.status === 'ready' || res.status === 'parsed' || res.status === 'failed') {
           resolve(res)
           return
         }

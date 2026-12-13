@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from typing import Any
 
@@ -29,10 +30,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.endpoints.qa_ask import _retrieval_config
 from app.core.exceptions import bad_request
+from app.core.logging import get_logger
 from app.core.responses import success_body
 from app.db.session import get_session
 from app.middleware.auth import AuthPrincipal, get_principal
 from app.services import embedding_service
+from app.services.space_visibility import narrow_space_ids, space_grants
+
+logger = get_logger(__name__)
 
 try:  # 用 numpy 把"逐条 cosine"换成一次矩阵乘法（771×1024 从 ~150ms 降到 ~5ms）
     import numpy as _np
@@ -56,10 +61,36 @@ ALLOWED_DOC_TYPES = {
 MAX_TOP_K = 50
 SNIPPET_CHARS = 220
 
+# 2026-12-10 修复「检索没有相似度阈值」：此前只要用了向量，哪怕所有分数都是 0.001
+# 也照样返回前 top_k —— 即「凑数式召回」，用户搜"如何养猫"也能拿到 6 条法律条文。
+#
+# 阈值依据本机 bge-m3 的实测分布（2026-12-10）：
+#   强相关「违约金过高」0.575-0.714 / 相关「合同解除」0.559-0.581
+#   弱相关「人工智能算法歧视」0.486-0.515 / **完全无关「如何养猫」0.424-0.438**
+# 取 0.45 可滤掉无关、同时保住法律语料里确实存在的弱相关命中。
+# bge-m3 的中文余弦基线偏高（无关查询也有 0.4+），阈值别照搬英文语料的 0.7-0.8。
+# 可用环境变量覆盖，便于按实际语料微调。
+MIN_VECTOR_SCORE = float(os.environ.get("KH_SEARCH_MIN_SCORE") or 0.45)
+
 # 进程内缓存（演示规模足够）：分片向量解析一次就够，查询向量同一问题复用
 _EMB_CACHE: dict[str, list[float]] = {}
 _QUERY_CACHE: dict[str, list[float]] = {}
 _QUERY_CACHE_MAX = 32
+# 2026-12-10 修复「分片向量缓存无上限」：此前 _EMB_CACHE 只写不删，
+# 每条约 8-10KB（1024 维浮点），960 条约 10MB 尚可，涨到 10 万条约 1GB，
+# 会直接把进程内存吃满。这里给一个容量上限，超限按最早写入的顺序淘汰（FIFO），
+# 保证内存有界；缓存本就是加速手段，淘汰只影响下一次的加载耗时。
+_EMB_CACHE_MAX = 5000
+
+
+def _cache_embedding(cid: str, vec: list[float]) -> None:
+    """写入分片向量缓存，超出容量上限时淘汰最早的条目。"""
+    if not cid or not vec:
+        return
+    if cid not in _EMB_CACHE and len(_EMB_CACHE) >= _EMB_CACHE_MAX:
+        for stale in list(_EMB_CACHE.keys())[: max(1, _EMB_CACHE_MAX // 10)]:
+            _EMB_CACHE.pop(stale, None)
+    _EMB_CACHE[cid] = vec
 
 
 # ---------------------------------------------------------------------------
@@ -142,24 +173,33 @@ async def retrieval_search(
     allowed_ids: list[str] | None = None
     if scope in _SCOPE_TO_TYPES:
         allowed_ids = await _scope_space_ids(session, tid, scope)
-        if space_ids:
-            space_ids = [sid for sid in space_ids if sid in set(allowed_ids)]
-        else:
-            space_ids = allowed_ids
-        if not space_ids:
-            # 该作用域没有空间：返回空结果而不是把另一类内容当兜底
-            return {
-                "success": True,
-                "data": {
-                    "query": query,
-                    "scope": {"space_ids": [], "kind": scope},
-                    "top_k": top_k,
-                    "total_candidates": 0,
-                    "items": [],
-                    "empty": True,
-                    "took_ms": int((time.monotonic() - started) * 1000),
-                },
-            }
+    # 2026-12-12 审查修复 H4：检索范围 = 请求空间 ∩ 作用域空间 ∩ 调用者可见空间。
+    # owner 的可见集合为 None（不限）；scope=any 同样要过可见性过滤。
+    grants = await space_grants(session, principal)
+    kept_ids, dropped_ids = narrow_space_ids(
+        space_ids, allowed_ids, None if grants is None else grants.keys()
+    )
+    if dropped_ids:
+        logger.warning(
+            "retrieval space_ids dropped (out of scope or no access)",
+            extra={"dropped": dropped_ids[:20], "scope": scope},
+        )
+    restricted = allowed_ids is not None or grants is not None
+    space_ids = kept_ids or []
+    if restricted and not space_ids:
+        # 作用域 / 可见范围内没有空间：返回空结果，不把另一类内容当兜底，也不退化成全租户
+        return {
+            "success": True,
+            "data": {
+                "query": query,
+                "scope": {"space_ids": [], "kind": scope},
+                "top_k": top_k,
+                "total_candidates": 0,
+                "items": [],
+                "empty": True,
+                "took_ms": int((time.monotonic() - started) * 1000),
+            },
+        }
 
     # ---- 候选集：空间内全量（向量排序在应用层，不能被 SQL 预截断） ----
     where = ["c.tenant_id = :tid", "c.deleted_at IS NULL", "c.is_enabled = true"]
@@ -245,7 +285,7 @@ async def retrieval_search(
                     except Exception:  # noqa: BLE001
                         raw = None
                 if isinstance(raw, (list, tuple)) and raw:
-                    _EMB_CACHE[str(r.get("id"))] = list(raw)
+                    _cache_embedding(str(r.get("id")), list(raw))
         except Exception:  # noqa: BLE001
             pass
 
@@ -304,7 +344,13 @@ async def retrieval_search(
     # 关键：numpy 分支只把分数写进 c["_score"]，候选列表仍是 SQL 顺序（knowledge_id, chunk_index）。
     # 少了这一步，"语义检索"每次都会按 chunk_index 顺序取前 5 条 → 永远同一个文档（本 bug 已修）。
     candidates.sort(key=lambda c: (c["_score"], -int(c.get("chunk_index") or 0)), reverse=True)
-    picked = [c for c in candidates[: max(recall_n, top_k)] if c["_score"] > 0 or vectors_used]
+    window = candidates[: max(recall_n, top_k)]
+    if vectors_used:
+        # 向量策略：低于绝对阈值的候选视为不相关，宁可不返回也不拿低分凑数
+        picked = [c for c in window if float(c.get("_score") or 0.0) >= MIN_VECTOR_SCORE]
+    else:
+        # 关键词降级：分数是命中次数，>=1 才算命中
+        picked = [c for c in window if c["_score"] > 0]
 
     items: list[dict[str, Any]] = []
     for c in picked[:top_k]:

@@ -18,12 +18,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from sqlalchemy.exc import ProgrammingError
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import (
     AppError,
     app_error_handler,
     http_exception_handler,
+    programming_error_handler,
     unhandled_exception_handler,
     validation_exception_handler,
 )
@@ -96,9 +98,77 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:  # noqa: BLE001
             pass
 
+        # 2026-12-10 兜底：上传解析已改为后台任务（进程内，无 Redis 队列），
+        # 进程重启会中断正在跑的解析，文档会永久停在 pending。
+        # 启动时把「长时间停在 pending/parsing」的文档标记为失败并写明原因，
+        # 用户可以点「重试」重新解析，避免出现永远转圈的死档。
+        # 只在启动时执行一次：此刻本进程还没派发任何解析任务，不会误杀。
+        async def _recover_stuck_pending() -> None:
+            try:
+                from sqlalchemy import text as _sql_text
+
+                from app.db.session import get_session_factory
+
+                factory = get_session_factory(settings)
+                async with factory() as _session:
+                    res = await _session.execute(
+                        _sql_text(
+                            "UPDATE knowledges SET parse_status = 'failed', "
+                            "  error_message = '解析任务在服务重启时被中断，请点「重试」重新解析', "
+                            "  updated_at = now() "
+                            "WHERE parse_status IN ('pending', 'parsing') "
+                            "  AND deleted_at IS NULL "
+                            "  AND updated_at < now() - interval '3 minutes'"
+                        )
+                    )
+                    affected = int(res.rowcount or 0)
+                    await _session.commit()
+                    if affected:
+                        logger.warning(
+                            "startup: stuck pending documents marked failed",
+                            extra={"count": affected},
+                        )
+            except Exception:  # noqa: BLE001 - 兜底失败不影响服务启动
+                logger.exception("startup pending recovery failed")
+
+        try:
+            app.state.recover_task = _asyncio.create_task(_recover_stuck_pending())
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 2026-12-13 H7：分片编辑后向量写回若失败（DB 瞬断 / 进程中断），分片会停在
+        # index_status='processing'。启动时先补偿一次，之后每 RECONCILE_INTERVAL_SECONDS 扫一次
+        # 超过 RECONCILE_STALE_SECONDS 的悬挂分片；单轮失败只记日志，下一轮重试。
+        async def _reconcile_chunks_loop() -> None:
+            from app.api.v1.endpoints import chunk_write as _cw
+            from app.db.session import get_session_factory
+
+            factory = get_session_factory(settings)
+            logger.info(
+                "chunk reconcile loop started",
+                extra={
+                    "interval_seconds": _cw.RECONCILE_INTERVAL_SECONDS,
+                    "stale_seconds": _cw.RECONCILE_STALE_SECONDS,
+                },
+            )
+            while True:
+                try:
+                    async with factory() as _session:
+                        stats = await _cw.reconcile_stuck_chunks(_session)
+                    if stats["scanned"]:
+                        logger.warning("chunk reconcile: stuck processing chunks handled", extra=stats)
+                except Exception:  # noqa: BLE001 - 单轮失败不终止循环
+                    logger.exception("chunk reconcile round failed")
+                await _asyncio.sleep(_cw.RECONCILE_INTERVAL_SECONDS)
+
+        app.state.chunk_reconcile_task = _asyncio.create_task(_reconcile_chunks_loop())
+
         try:
             yield
         finally:
+            _reconcile = getattr(app.state, "chunk_reconcile_task", None)
+            if _reconcile is not None:
+                _reconcile.cancel()
             # 工作包 E：API 侧 arq 投递池释放（Redis 未启用时为 no-op）
             try:
                 from app.tasks.arq_pool import dispose_arq_pool
@@ -150,6 +220,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_exception_handler(AppError, app_error_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)
+    # 缺表（UndefinedTable）降级 503/1008；其余 ProgrammingError 重抛回原 500 路径
+    app.add_exception_handler(ProgrammingError, programming_error_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)
 
     # 业务路由

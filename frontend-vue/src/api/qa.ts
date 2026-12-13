@@ -11,7 +11,7 @@
  * A-10 语义是「提问」，需 POST 带 body，因此不能用 EventSource（只支持 GET），
  * 改用 fetch + ReadableStream 手工解析 SSE 帧。
  */
-import { getToken, ApiError, requestA } from './httpA'
+import { getToken, ApiError, requestA, refreshTokenOnce, handleUnauthorized } from './httpA'
 import type { AskRequest, CitationData, CitationItem, QaStreamEvent } from '@/types/contracts'
 
 /**
@@ -140,6 +140,19 @@ export async function uploadAttachment(file: File): Promise<QaAttachment> {
   let response: Response
   try {
     response = await fetch(url, { method: 'POST', headers, body: await file.arrayBuffer() })
+    // 2026-12-09：附件上传同样走 fetch 旁路，401 需自行续期重放一次。
+    if (response.status === 401) {
+      const newToken = await refreshTokenOnce()
+      if (newToken) {
+        response = await fetch(url, {
+          method: 'POST',
+          headers: { ...headers, Authorization: `Bearer ${newToken}` },
+          body: await file.arrayBuffer()
+        })
+      } else {
+        handleUnauthorized()
+      }
+    }
   } catch (error) {
     throw new ApiError('附件上传失败：无法连接后端', 0, -1, error)
   }
@@ -184,14 +197,43 @@ export async function askStream(
     headers.Authorization = `Bearer ${token}`
   }
 
-  let response: Response
-  try {
-    response = await fetch(buildApiAUrl('/v1/qa/ask'), {
+  /**
+   * 2026-12-09：fetch 旁路不经过 axios 拦截器，401 需要自己处理。
+   * 首次 401 时用 refresh_token 换新令牌重放一次；续期失败则清凭据并广播，
+   * 让 auth store 把用户送回登录页（否则问答页会一直报「请求失败」）。
+   */
+  const send = async (authHeaders: Record<string, string>): Promise<Response> =>
+    fetch(buildApiAUrl('/v1/qa/ask'), {
       method: 'POST',
-      headers,
+      headers: authHeaders,
       body: JSON.stringify(req),
       signal
     })
+
+  let response: Response
+  try {
+    response = await send(headers)
+    if (response.status === 401) {
+      const newToken = await refreshTokenOnce()
+      if (newToken) {
+        response = await send({ ...headers, Authorization: `Bearer ${newToken}` })
+      } else {
+        handleUnauthorized()
+      }
+    }
+    /**
+     * 2026-12-10：网关在后端重启的窗口期会返回 502/503/504
+     * （502 Bad Gateway 表示 nginx 拿不到上游响应，典型就是后端进程还没起来）。
+     * 这属于基础设施抖动、不是用户操作错误，按 1.5s / 3s 退避重试两次
+     * （合计约 4.5 秒，覆盖本机后端 2-4 秒的启动时间），用户大概率无感；
+     * 仍失败才走下面的错误提示。
+     */
+    let retry = 0
+    while (!response.ok && [502, 503, 504].includes(response.status) && retry < 2) {
+      retry += 1
+      await new Promise((resolve) => setTimeout(resolve, retry * 1500))
+      response = await send(headers)
+    }
   } catch (error) {
     // AbortError 交由调用方区分处理（用户主动停止生成不算错误）
     if (error instanceof DOMException && error.name === 'AbortError') {
@@ -268,6 +310,12 @@ export interface StoredMessage {
   role: 'user' | 'assistant' | string
   content: string | null
   knowledge_references?: CitationItem[] | null
+  /**
+   * 用户消息携带的附件元信息（后端 messages.attachments 列）。
+   * 只有 name / kind / chars，不含解析正文与原图（原图不落盘），
+   * 因此历史回放只能渲染文件卡片，无法还原缩略图。
+   */
+  attachments?: Array<{ name?: string; kind?: string; chars?: number }> | null
   created_at?: string | null
 }
 
@@ -285,6 +333,20 @@ export async function listSessionMessages(sessionId: string): Promise<StoredMess
   if (Array.isArray(rows)) return rows
   const items = (rows as { items?: StoredMessage[] }).items
   return Array.isArray(items) ? items : []
+}
+
+/**
+ * 删除一个历史会话（后端软删 + 级联软删消息）。
+ *
+ * 必须真的调后端：左栏此前只在 localStorage 里过滤条目，
+ * 数据库记录仍在，刷新时 `syncConversationsFromServer()` 会把它补回来，
+ * 表现为「删掉的对话刷新后又出现」。
+ */
+export async function deleteSession(sessionId: string): Promise<void> {
+  await requestA<{ success?: boolean }>({
+    url: `/v1/sessions/${encodeURIComponent(sessionId)}`,
+    method: 'DELETE'
+  })
 }
 
 /** 会话摘要（列表用）。 */

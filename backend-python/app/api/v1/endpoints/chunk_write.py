@@ -23,7 +23,7 @@
 1. **归属层**：分块所属文档的 KB 创建者且角色 ≥ contributor，或 Admin；
 2. **授权层**：该 KB 的 KBAccessWrite（editor 及以上）。
 
-`require_kb_update_access` 已同时覆盖两层，这里额外确认「分块确实属于
+`require_kb_role_access(editor)`（2026-12-12 H5-3 起）负责空间授权，这里额外确认「分块确实属于
 路径里的 knowledge_id」—— 否则用 A 文档的权限改 B 文档的分块，
 是跨文档越权。
 
@@ -48,15 +48,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_app_settings
 from app.api.v1.endpoints.chunks import _CHUNK_COLUMNS, _to_chunk
 from app.core.config import Settings
-from app.core.exceptions import AppError, ErrorCode, bad_request, forbidden, not_found
+from app.core.exceptions import (
+    AppError,
+    ErrorCode,
+    _undefined_table_in_chain,
+    bad_request,
+    forbidden,
+    not_found,
+)
 from app.core.logging import get_logger
-from app.core.responses import request_id_of, success_body
+from app.core.responses import request_id_of
 from app.db.session import get_write_session
 from app.middleware.auth import AuthPrincipal, get_principal
+from app.services import embedding_service
+from app.services import settings_store as store
 from app.services.kb_authorization import (
     KBAccessDenied,
     KBAccessNotFound,
-    require_kb_update_access,
+    require_kb_role_access,
 )
 
 logger = get_logger(__name__)
@@ -67,6 +76,24 @@ router = APIRouter(prefix="/chunks", tags=["分块写"])
 async def _write_session(settings: Settings = Depends(get_app_settings)):
     async for s in get_write_session(settings):
         yield s
+
+
+async def _require_chunk_kb_write(
+    session: AsyncSession, principal: AuthPrincipal, kb_id: str
+) -> dict[str, Any]:
+    """分块写门禁（2026-12-12 H5-3）：工作空间 viewer 先拦 → require_kb_role_access(editor)。
+
+    原先的旧门禁带归属层（OwnedKBOrAdmin），kb_members 明确授予 editor、但不是空间创建者的
+    成员会被 403；空间授权以 kb_members 为准（AGENTS.md §6）。
+    """
+    if (getattr(principal, "role", "") or "").lower() in ("viewer", "readonly", "read"):
+        raise forbidden("查看权限账号不能执行写操作")
+    try:
+        return await require_kb_role_access(session, principal, kb_id, "editor")
+    except KBAccessNotFound:
+        raise not_found("knowledge base not found") from None
+    except KBAccessDenied:
+        raise forbidden("当前空间角色无权执行该操作") from None
 
 
 async def _load_chunk_for_write(
@@ -91,12 +118,7 @@ async def _load_chunk_for_write(
         raise not_found("knowledge not found")
 
     kb_id = str(knowledge["knowledge_base_id"])
-    try:
-        await require_kb_update_access(session, principal, kb_id)
-    except KBAccessNotFound:
-        raise not_found("knowledge base not found") from None
-    except KBAccessDenied:
-        raise forbidden("Permission denied to access this knowledge base") from None
+    await _require_chunk_kb_write(session, principal, kb_id)
 
     chunk = (
         await session.execute(
@@ -181,6 +203,117 @@ async def _save_revision(
     )
 
 
+async def _reembed_chunk(
+    session: AsyncSession,
+    *,
+    chunk_id: str,
+    content: str,
+    expected_revision: int | None = None,
+) -> dict[str, Any] | None:
+    """编辑 / 回滚 / 补偿时重算该分片向量（2026-12-13 H6 P3，H7 补 error_message 与版本守卫）。
+
+    复用解析链路同一入口：`settings_store.embedding_target` + `embedding_service.embed_texts`
+    （见 spaces_alias._run_parse_pipeline）。`embed_texts` 失败不抛、返回 None。
+    - 成功：写 embedding，index_status='indexed'，error_message 清空
+    - 失败：embedding 置 NULL（旧向量与新内容不符，留着会误召回），index_status='pending'
+      （与解析链路拿不到向量时同值），error_message 写明原因，记 WARNING
+    - expected_revision：只在 content_revision 仍等于它时写回；期间又被编辑则返回 None，
+      不覆盖新内容（新编辑会自行重算）
+    返回实际写入的 `{"index_status", "error_message"}`。内容修改已在调用前提交：
+    这里失败不回滚内容、不抛 500；写回本身失败时如实返回 processing，交给补偿任务。
+    """
+    emb_model, emb_dim, _source = await store.embedding_target(session)
+    vectors = await embedding_service.embed_texts([content], model=emb_model, dim=emb_dim)
+    vector = vectors[0] if vectors else None
+    if vector:
+        status, err = "indexed", None
+    elif not embedding_service.available():
+        status, err = "pending", "向量服务未配置：内容已保存，未重建向量索引"
+    else:
+        model = emb_model or embedding_service.model_name()
+        status, err = "pending", f"向量化失败（模型 {model}）：内容已保存，未重建向量索引，详见服务日志"
+    sql = (
+        "UPDATE chunks SET embedding = cast(:emb as jsonb), index_status = :st, error_message = :err "
+        "WHERE id = :cid AND deleted_at IS NULL"
+    )
+    params: dict[str, Any] = {
+        "emb": json.dumps(vector) if vector else None,
+        "st": status,
+        "err": err,
+        "cid": chunk_id,
+    }
+    if expected_revision is not None:
+        sql += " AND content_revision = :rev"
+        params["rev"] = int(expected_revision)
+    try:
+        res = await session.execute(text(sql), params)
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001 - 内容已提交，向量回写失败只降级、不 500
+        await session.rollback()
+        logger.warning(
+            "chunk re-embed write failed", extra={"chunk_id": chunk_id, "error": type(exc).__name__}
+        )
+        return {"index_status": "processing", "error_message": None}
+    if not int(res.rowcount or 0):
+        logger.info("chunk re-embed skipped: revision changed", extra={"chunk_id": chunk_id})
+        return None
+    if err:
+        logger.warning(
+            "chunk re-embed failed, index_status=pending", extra={"chunk_id": chunk_id, "reason": err}
+        )
+    return {"index_status": status, "error_message": err}
+
+
+# 2026-12-13 H7：补偿任务参数（main.lifespan 周期调用 reconcile_stuck_chunks）
+RECONCILE_INTERVAL_SECONDS = 300
+RECONCILE_STALE_SECONDS = 300
+RECONCILE_BATCH = 50
+
+
+async def reconcile_stuck_chunks(
+    session: AsyncSession,
+    *,
+    stale_seconds: int = RECONCILE_STALE_SECONDS,
+    limit: int = RECONCILE_BATCH,
+) -> dict[str, int]:
+    """补偿：重算停在 index_status='processing' 超过 stale_seconds 的分片（2026-12-13 H7）。
+
+    来源：编辑 / 回滚已提交内容、但向量写回失败（DB 瞬断）或进程在两步之间被中断。
+    逐条走 `_reembed_chunk`（带 expected_revision 守卫，不覆盖期间的新编辑）。
+    结果：indexed / pending（error_message 写明原因）/ skipped（期间被编辑）/
+    still_processing（写回仍失败，下一轮再试）。
+    """
+    rows = (
+        await session.execute(
+            text(
+                "SELECT id, content, content_revision FROM chunks "
+                "WHERE index_status = 'processing' AND deleted_at IS NULL "
+                "AND updated_at < now() - (:age * interval '1 second') "
+                "ORDER BY updated_at LIMIT :lim"
+            ),
+            {"age": int(stale_seconds), "lim": int(limit)},
+        )
+    ).mappings().all()
+    await session.commit()
+    stats = {"scanned": len(rows), "indexed": 0, "pending": 0, "skipped": 0, "still_processing": 0}
+    for r in rows:
+        res = await _reembed_chunk(
+            session,
+            chunk_id=str(r["id"]),
+            content=str(r["content"] or ""),
+            expected_revision=int(r["content_revision"] or 0),
+        )
+        if res is None:
+            stats["skipped"] += 1
+        elif res["index_status"] == "indexed":
+            stats["indexed"] += 1
+        elif res["index_status"] == "pending":
+            stats["pending"] += 1
+        else:
+            stats["still_processing"] += 1
+    return stats
+
+
 @router.put("/{knowledge_id}/{chunk_id}", summary="编辑分块（乐观锁）", response_model=None)
 async def update_chunk(
     knowledge_id: str,
@@ -246,6 +379,7 @@ async def update_chunk(
             "content_hash = :chash",
             # 编辑后当前内容未反映到检索库，索引状态置 processing（对齐契约）
             "index_status = 'processing'",
+            "error_message = NULL",
         ]
         params.update(
             {
@@ -297,12 +431,22 @@ async def update_chunk(
     except AppError:
         await session.rollback()
         raise
-    except Exception:
+    except Exception as exc:
         await session.rollback()
+        if _undefined_table_in_chain(exc) is not None:
+            raise
         logger.exception("update chunk failed", extra={"chunk_id": chunk_id})
         raise AppError(
             ErrorCode.INTERNAL_SERVER, "failed to update chunk", http_status=500
         ) from None
+
+    if content_changed:
+        updated = dict(updated)
+        reembed = await _reembed_chunk(
+            session, chunk_id=chunk_id, content=new_content, expected_revision=next_revision
+        )
+        if reembed is not None:
+            updated.update(reembed)
 
     logger.info(
         "chunk updated",
@@ -392,7 +536,8 @@ async def revert_chunk(
                 text(
                     "UPDATE chunks SET content = :content, is_enabled = :enabled, "
                     "content_revision = :rev, content_hash = :chash, "
-                    "index_status = 'processing', last_editor_id = :editor, updated_at = now() "
+                    "index_status = 'processing', error_message = NULL, last_editor_id = :editor, "
+                    "updated_at = now() "
                     f"WHERE id = :cid AND deleted_at IS NULL RETURNING {_CHUNK_COLUMNS}"
                 ),
                 {
@@ -418,12 +563,24 @@ async def revert_chunk(
     except AppError:
         await session.rollback()
         raise
-    except Exception:
+    except Exception as exc:
         await session.rollback()
+        if _undefined_table_in_chain(exc) is not None:
+            raise
         logger.exception("revert chunk failed", extra={"chunk_id": chunk_id})
         raise AppError(
             ErrorCode.INTERNAL_SERVER, "failed to revert chunk", http_status=500
         ) from None
+
+    updated = dict(updated)
+    reembed = await _reembed_chunk(
+        session,
+        chunk_id=chunk_id,
+        content=str(target["content"] or ""),
+        expected_revision=next_revision,
+    )
+    if reembed is not None:
+        updated.update(reembed)
 
     logger.info(
         "chunk reverted",
@@ -529,12 +686,7 @@ async def delete_chunks_by_knowledge(
     ).mappings().first()
     if knowledge is None:
         raise not_found("knowledge not found")
-    try:
-        await require_kb_update_access(session, principal, str(knowledge["knowledge_base_id"]))
-    except KBAccessNotFound:
-        raise not_found("knowledge base not found") from None
-    except KBAccessDenied:
-        raise forbidden("Permission denied to access this knowledge base") from None
+    await _require_chunk_kb_write(session, principal, str(knowledge["knowledge_base_id"]))
 
     try:
         result = await session.execute(

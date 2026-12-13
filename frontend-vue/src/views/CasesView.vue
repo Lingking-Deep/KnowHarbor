@@ -652,7 +652,12 @@ async function submitCreate(): Promise<void> {
             <span>更新时间</span><b>{{ fmtTime(detail.updated_at) }}</b>
           </div>
 
-          <div v-if="detail.description" class="notice">{{ detail.description }}</div>
+          <!-- 案件事由（2026-12-10）：原来是一整块纯文本，现改为「白色标题标识 + 下方正文」，
+               与下方时间线条目（绿点 + 加粗标题 + 次要色正文）保持同一套视觉语言。 -->
+          <div v-if="detail.description" class="cr-block">
+            <div class="cr-title">案件事由</div>
+            <p class="cr-text">{{ detail.description }}</p>
+          </div>
 
           <!-- B-17 阶段流转 -->
           <div class="notice" style="margin-top: 10px">
@@ -895,6 +900,14 @@ async function submitCreate(): Promise<void> {
 </template>
 
 <style scoped>
+/* 案件事由：标题标识（白字）+ 正文。
+   正文规格与下方时间线条目 `.tl-main small` 严格一致（字号 11.5px + --text3 + 行高 1.5），
+   保证同一屏内两处说明文字阅读感统一；配色走主题变量，深浅主题自动适配。 */
+.cr-block{margin-top:12px;padding:11px 13px;border:1px solid rgba(31,160,106,.2);border-radius:8px;background:rgba(31,160,106,.07)}
+.cr-title{display:flex;align-items:center;gap:8px;font-size:calc(12.5px + var(--fs,0px));font-weight:600;color:var(--text);margin-bottom:6px}
+.cr-title::before{content:'';flex:none;width:8px;height:8px;border-radius:50%;background:var(--accent)}
+.cr-text{margin:0;font-size:calc(11.5px + var(--fs,0px));line-height:1.5;color:var(--text3)}
+
 /* 时间线圆点与标签行：布局层未覆盖这两组，补最小增量（不覆盖任何既有样式） */
 .tl-item{display:flex;gap:10px;padding:11px 0;border-bottom:1px solid var(--border)}
 .tl-item:last-child{border-bottom:0}

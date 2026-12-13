@@ -21,7 +21,9 @@ export function login(payload: LoginRequest): Promise<LoginData> {
 /** 登录并持久化 token 与用户信息，供页面直接调用。 */
 export async function loginAndStore(payload: LoginRequest): Promise<LoginData> {
   const data = await login(payload)
-  setToken(data.access_token, data.user)
+  // 2026-12-09：同时落 refresh_token，支撑 httpA/httpB 的 401 自动续期。
+  // 缺了它，令牌一过期（默认 24h）首页就会反复弹「数据加载失败」。
+  setToken(data.access_token, data.user, data.refresh_token)
   return data
 }
 

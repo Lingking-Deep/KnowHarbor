@@ -53,12 +53,12 @@ from app.core.exceptions import AppError, ErrorCode, bad_request, conflict, not_
 from app.core.gotime import go_time
 from app.core.logging import get_logger
 from app.core.responses import request_id_of, success_body
-from app.db.session import get_session, get_write_session
+from app.db.session import get_write_session
 from app.middleware.auth import AuthPrincipal, get_principal
 from app.services.kb_authorization import (
     KBAccessDenied,
     KBAccessNotFound,
-    require_kb_update_access,
+    require_kb_role_access,
     resolve_kb_access,
 )
 
@@ -83,21 +83,22 @@ async def _require_kb(
 ) -> dict[str, Any]:
     """KB 门禁。
 
-    写路径复用 `require_kb_update_access`：它等价于 契约层的
-    `OwnedKBOrAdmin`（归属层）+ `KBAccessWrite(editor)`（授权层）两层正交判定。
-    只调 `resolve_kb_access` 会漏掉归属层 —— 那会让任意一个对该 KB 有 editor
-    成员资格的人绕过"必须拥有该 KB 或为 Admin"的约束，属权限放大。
+    写路径（2026-12-12 H5-3）：工作空间 viewer 先拦，再走 `require_kb_role_access(editor)`。
+    原先复用的旧门禁带归属层（OwnedKBOrAdmin），会把 kb_members 明确授予 editor、
+    但不是空间创建者的成员拦成 403；空间授权以 kb_members 为准（AGENTS.md §6）。
     读路径沿用 viewer 级 KB 授权（Go: Viewer + KBAccessRead）。
     """
     if write:
+        from app.core.exceptions import forbidden
+
+        if (getattr(principal, "role", "") or "").lower() in ("viewer", "readonly", "read"):
+            raise forbidden("查看权限账号不能执行写操作")
         try:
-            return await require_kb_update_access(session, principal, kb_id)
+            return await require_kb_role_access(session, principal, kb_id, "editor")
         except KBAccessNotFound:
             raise not_found("knowledge base not found") from None
         except KBAccessDenied:
-            from app.core.exceptions import forbidden
-
-            raise forbidden("access denied") from None
+            raise forbidden("当前空间角色无权执行该操作") from None
 
     try:
         return await resolve_kb_access(session, principal, kb_id, required_role="viewer")

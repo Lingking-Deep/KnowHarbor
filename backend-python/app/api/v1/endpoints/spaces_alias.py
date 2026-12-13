@@ -23,29 +23,76 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-import time
+import logging
 import uuid
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
-from app.core.exceptions import forbidden, not_found
+from app.core.exceptions import conflict, forbidden, not_found
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_session
 from app.middleware.auth import AuthPrincipal, get_principal
+from app.services.kb_authorization import KBAccessDenied, KBAccessNotFound, resolve_kb_access
+from app.services.space_visibility import space_grants, space_role
 # 为设置项「解析引擎 / 存储引擎」生效而改（SETTINGS_FULL_TASK §3.7）
 from app.services import chunk_service, embedding_service, parse_service
 from app.services import settings_store as store
 
 router = APIRouter(tags=["空间 / 文档（契约别名）"])
 
+logger = logging.getLogger(__name__)
+
 # 与后端 A 其他上传共用同一个本地存储根
 _STORE_ROOT = Path(r"D:\知港系统\backend-python\data\uploads")
+
+
+def _space_not_accessible() -> JSONResponse:
+    """空间不存在 / 跨租户 / 无授权统一 404（同一文案，防枚举）。2026-12-12 审查修复 H4。"""
+    return JSONResponse(
+        status_code=404,
+        content={"success": False, "error": {"code": 1003, "message": "空间不存在或无权访问"}},
+    )
+
+
+async def _space_access_role(
+    session: AsyncSession, principal: AuthPrincipal, space_id: str
+) -> str | None:
+    """空间读权限 + 调用者在该空间的角色；无权返回 None。
+
+    门禁复用 resolve_kb_access（owner 放行，其余必须有 viewer 及以上的 live 授权）。
+    """
+    try:
+        await resolve_kb_access(session, principal, space_id, required_role="viewer")
+    except (KBAccessDenied, KBAccessNotFound):
+        return None
+    return space_role(await space_grants(session, principal), space_id)
+
+
+# 2026-12-12 审查修复 H5-1：文档读接口统一口径（不存在 / 跨租户 / 无空间授权同为 404，同一文案防枚举）
+_DOC_NOT_ACCESSIBLE = "文档不存在或无权访问"
+
+
+async def _require_doc_read(session: AsyncSession, principal: AuthPrincipal, row: Any) -> None:
+    """文档读权限：文档行必须存在，且调用者对其所属空间有 viewer 及以上读权限。
+
+    复用 resolve_kb_access（与 A-03/A-04 同一判定）；API Key 无用户身份会被拒绝（fail-closed）。
+    必须在读 chunks / file_path / 拼正文之前调用。
+    """
+    if row is None:
+        raise not_found(_DOC_NOT_ACCESSIBLE)
+    try:
+        await resolve_kb_access(
+            session, principal, row["knowledge_base_id"], required_role="viewer"
+        )
+    except (KBAccessDenied, KBAccessNotFound):
+        raise not_found(_DOC_NOT_ACCESSIBLE) from None
 
 
 def _status_of(raw: Any) -> str:
@@ -77,8 +124,8 @@ def _doc_model(row: Any, chunk_count: int = 0) -> dict[str, Any]:
         "sha256": row["file_hash"] or "",
         "status": _status_of(row["parse_status"]),
         "parser": None,
-        "attempt": 1,
-        "max_attempts": 3,
+        # 2026-12-10：knowledges 表没有尝试次数字段，此前写死的 `attempt=1 / max_attempts=3`
+        # 是假数据（所有文档永远是 1/3，与实际重试次数无关），按要求不再返回。
         "chunk_count": chunk_count,
         "error": row["error_message"],
         "created_at": row["created_at"].isoformat() if row["created_at"] else "",
@@ -175,27 +222,27 @@ async def _run_parse_pipeline(
     await store.ensure_schema(session)
     parser = await store.default_parser(session)
     if parser is None:
-        await _mark_parse_failed(session, knowledge_id, "没有可用的解析引擎，请先在设置中启用一个")
+        await _mark_parse_failed(session, knowledge_id, "没有可用的解析引擎，请先在设置中启用一个", tenant_id=tenant_id)
         return {"status": "failed", "chunks": 0, "parser": None}
 
     parser_id = str(parser["id"])
     path = Path(file_path)
     if not path.exists():
-        await _mark_parse_failed(session, knowledge_id, f"源文件不存在：{file_path}")
+        await _mark_parse_failed(session, knowledge_id, f"源文件不存在：{file_path}", tenant_id=tenant_id)
         return {"status": "failed", "chunks": 0, "parser": parser_id}
 
     try:
         blocks = parse_service.parse_to_blocks(path, parser_id)
     except parse_service.ParseError as exc:
-        await _mark_parse_failed(session, knowledge_id, str(exc)[:480])
+        await _mark_parse_failed(session, knowledge_id, str(exc)[:480], tenant_id=tenant_id)
         return {"status": "failed", "chunks": 0, "parser": parser_id}
     except Exception as exc:  # noqa: BLE001 - 解析异常必须落库为失败，不冒泡成 500
-        await _mark_parse_failed(session, knowledge_id, f"解析异常：{str(exc)[:460]}")
+        await _mark_parse_failed(session, knowledge_id, f"解析异常：{str(exc)[:460]}", tenant_id=tenant_id)
         return {"status": "failed", "chunks": 0, "parser": parser_id}
 
     pieces = chunk_service.split_blocks(blocks)
     if not pieces:
-        await _mark_parse_failed(session, knowledge_id, "解析结果为空（文件无有效文本）")
+        await _mark_parse_failed(session, knowledge_id, "解析结果为空（文件无有效文本）", tenant_id=tenant_id)
         return {"status": "failed", "chunks": 0, "parser": parser_id}
 
     cfg = await store.merged(session, store.KEY_DEFAULTS, store.DEFAULTS_DEFAULT)
@@ -250,15 +297,92 @@ async def _run_parse_pipeline(
     }
 
 
-async def _mark_parse_failed(session: AsyncSession, knowledge_id: str, message: str) -> None:
+async def _mark_parse_failed(
+    session: AsyncSession, knowledge_id: str, message: str, *, tenant_id: int
+) -> None:
+    # 2026-12-12 审查修复 S3：必须带租户条件，避免改到其它租户的同 id 文档
     await session.execute(
         text(
             "UPDATE knowledges SET parse_status = 'failed', error_message = :m, "
-            "  updated_at = now() WHERE id = :id"
+            "  updated_at = now() WHERE id = :id AND tenant_id = :tid"
         ),
-        {"m": message[:500], "id": knowledge_id},
+        {"m": message[:500], "id": knowledge_id, "tid": int(tenant_id)},
     )
     await session.commit()
+
+
+# ------------------------------------------------- 后台解析调度（上传 / 重试异步化）
+#
+# 2026-12-10 修复「上传到 100% 后报请求超时」：
+# 原实现在上传请求内**同步**跑「解析 → 分片 → 向量化 → 写 chunks」，
+# 142KB 的 markdown 切出 139 个分片、逐条向量化约 58 秒，同时越过
+# 前端 axios 的 30s 与 nginx proxy_read_timeout 的 60s —— 用户看到超时，
+# 而网关断开后后端仍在跑完，于是产生「报失败但后台其实成功」的幽灵文档。
+#
+# 现在：请求内只落盘 + 写一条 pending 行即返回；解析交给后台任务，
+# 由前端已有的 parse-status 轮询推进（CollectView 里的轮询逻辑本就存在）。
+#
+# 注意：本部署没有 Redis/队列（PYBACKEND_REDIS_ENABLED=false），后台任务是
+# 进程内的，**进程重启会中断**。启动时由 main.lifespan 的兜底扫描把长时间
+# 停留在 pending 的文档标记为失败，避免永久卡死。
+
+# 持有后台任务的强引用，防止事件循环把运行中的任务当垃圾回收掉。
+_BG_PARSE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+async def _parse_in_background(
+    tenant_id: int, knowledge_id: str, space_id: str, file_path: str
+) -> None:
+    """后台执行解析流水线，使用独立数据库会话（请求会话在响应后已关闭）。"""
+    from app.core.config import get_settings
+    from app.db.session import get_session_factory
+
+    session = None
+    try:
+        session = get_session_factory(get_settings())()
+        await _run_parse_pipeline(session, tenant_id, knowledge_id, space_id, file_path)
+    except Exception as exc:  # noqa: BLE001 - 后台异常必须落库为 failed，绝不静默
+        logger.exception("background parse failed", extra={"document_id": knowledge_id})
+        if session is not None:
+            try:
+                await _mark_parse_failed(
+                    session,
+                    knowledge_id,
+                    f"后台解析异常：{type(exc).__name__}: {exc}"[:480],
+                    tenant_id=tenant_id,
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "mark parse failed also failed", extra={"document_id": knowledge_id}
+                )
+    finally:
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def schedule_parse(
+    tenant_id: int, knowledge_id: str, space_id: str, file_path: str
+) -> None:
+    """把解析排进后台后立即返回（上传 / 重试端点用）。
+
+    派发失败不影响请求本身：文档保持 pending，由启动兜底扫描兜住，
+    用户可以点「重试」重新解析。
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        logger.warning(
+            "no running loop, document stays pending", extra={"document_id": knowledge_id}
+        )
+        return
+    task = loop.create_task(
+        _parse_in_background(tenant_id, knowledge_id, space_id, file_path)
+    )
+    _BG_PARSE_TASKS.add(task)
+    task.add_done_callback(_BG_PARSE_TASKS.discard)
 
 
 # ------------------------------------------------------------------ A-02 列表
@@ -275,6 +399,15 @@ async def list_spaces(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     tid = int(principal.tenant_id)
+    # 2026-12-12 审查修复 H4：owner 可见本租户全部空间；其余只认 kb_members live 授权
+    grants = await space_grants(session, principal)
+    params: dict[str, Any] = {"tid": tid}
+    grant_filter = ""
+    if grants is not None:
+        if not grants:
+            return {"success": True, "data": {"items": [], "total": 0}}
+        grant_filter = "AND kb.id = ANY(:granted_ids) "
+        params["granted_ids"] = sorted(grants)
     rows = (
         await session.execute(
             text(
@@ -288,14 +421,19 @@ async def list_spaces(
                 "  coalesce((kb.profile_config::jsonb) ->> 'source_scope', '') AS source_scope "
                 "FROM knowledge_bases kb "
                 "WHERE kb.tenant_id = :tid AND kb.deleted_at IS NULL "
-                "ORDER BY kb.created_at DESC"
+                + grant_filter
+                + "ORDER BY kb.created_at DESC"
             ),
-            {"tid": tid},
+            params,
         )
     ).mappings().all()
 
     items = []
     for r in rows:
+        role = space_role(grants, r["id"])
+        if role is None:
+            logger.warning("space skipped: grant role not in vocabulary", extra={"space_id": r["id"]})
+            continue
         items.append({
             "space_id": r["id"],
             "name": r["name"],
@@ -303,7 +441,7 @@ async def list_spaces(
             "purpose": r["type"] or "document",
             # 13.docx 第 10 条：law=公开法律文献（法律检索可见）；case=私有案件库（案件管理可见）
             "source_scope": r["source_scope"] or "",
-            "role": "owner",
+            "role": role,
             "doc_count": int(r["doc_count"] or 0),
             "parsed_count": int(r["parsed_count"] or 0),
             "failed_count": int(r["failed_count"] or 0),
@@ -318,7 +456,7 @@ async def get_space(
     space_id: str,
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
-) -> dict[str, Any]:
+) -> Any:
     tid = int(principal.tenant_id)
     kb = (
         await session.execute(
@@ -330,7 +468,11 @@ async def get_space(
         )
     ).mappings().first()
     if kb is None:
-        return {"success": False, "error": {"code": 1004, "message": "空间不存在"}}
+        return _space_not_accessible()
+    # 2026-12-12 审查修复 H4：空间成员级读权限（非成员与不存在同为 404）
+    role = await _space_access_role(session, principal, space_id)
+    if role is None:
+        return _space_not_accessible()
 
     docs = (
         await session.execute(
@@ -374,7 +516,7 @@ async def get_space(
                 "name": kb["name"],
                 "description": kb["description"] or "",
                 "purpose": kb["type"] or "document",
-                "role": "owner",
+                "role": role,
                 "doc_count": len(documents),
                 "parsed_count": parsed,
                 "failed_count": failed,
@@ -392,16 +534,31 @@ async def get_space_members(
     space_id: str,
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
-) -> dict[str, Any]:
-    items: list[dict[str, Any]] = []
-    name = ""
+) -> Any:
+    # 2026-12-12 审查修复 S3：先确认空间属于调用者租户；
+    # 跨租户 / 不存在 / 已删除统一按不存在处理，不再返回别人空间的成员
+    tid = int(principal.tenant_id)
     try:
         row = (
             await session.execute(
-                text("SELECT name FROM knowledge_bases WHERE id = :id LIMIT 1"), {"id": space_id}
+                text(
+                    "SELECT name FROM knowledge_bases "
+                    "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL LIMIT 1"
+                ),
+                {"id": space_id, "tid": tid},
             )
         ).first()
-        name = row[0] if row else ""
+    except Exception:  # noqa: BLE001 - 查库失败按不存在处理（fail-closed）
+        row = None
+    if row is None:
+        return _space_not_accessible()
+    # 2026-12-12 审查修复 H4：先过成员级读权限，否则任何同租户账号都能读到成员邮箱
+    if await _space_access_role(session, principal, space_id) is None:
+        return _space_not_accessible()
+    name = row[0] or ""
+
+    items: list[dict[str, Any]] = []
+    try:
         rows = (
             await session.execute(
                 text(
@@ -453,6 +610,14 @@ async def upload_document(
     ).first()
     if not alive:
         raise not_found("知识空间不存在或已删除")
+
+    # 2026-12-12 审查修复 H5-2：空间级写门禁（kb_members editor 及以上，工作空间 owner 直通）。
+    # 不用 require_kb_update_access：其归属层会拦掉非创建者的 contributor（误伤可编辑成员）。
+    # 必须在读 body / 落盘 / INSERT knowledges 之前，避免出现「文件写了、行没写」。
+    try:
+        await resolve_kb_access(session, principal, space_id, required_role="editor")
+    except KBAccessDenied:
+        raise forbidden("当前空间角色无权向该空间上传资料") from None
 
     raw = await request.body()
     tid = int(principal.tenant_id)
@@ -515,9 +680,10 @@ async def upload_document(
     )
     await session.commit()
 
-    # 为设置项「默认解析引擎」生效而改（SETTINGS_FULL_TASK §3.7）：
-    # 落盘后立刻用当前默认引擎解析 → 分片 → 向量化 → 写 chunks，同步完成。
-    parsed = await _run_parse_pipeline(session, tid, kid, space_id, str(target))
+    # 2026-12-10：落盘 + 写 pending 行已经完成，解析交给后台任务后**立即返回**。
+    # 同步解析曾让 142KB 的 markdown 耗时约 58 秒（139 分片逐条向量化），
+    # 同时越过前端 axios 30s 与 nginx 60s 两个超时阈值，用户只看到「请求超时」。
+    schedule_parse(tid, kid, space_id, str(target))
 
     row = (
         await session.execute(
@@ -538,9 +704,10 @@ async def upload_document(
             "task": {
                 "task_id": "task_" + kid[:12],
                 "document_id": kid,
-                "status": parsed["status"],
+                # 后台解析中：前端据此进入 parse-status 轮询（A-07）
+                "status": "pending",
                 "type": "parse",
-                "parser": parsed.get("parser"),
+                "parser": None,
                 "chunk_count": chunk_count,
             },
             "space_id": space_id,
@@ -560,15 +727,107 @@ async def get_document(
             text(
                 "SELECT id, knowledge_base_id, type, title, file_name, file_type, file_size, "
                 "       file_hash, parse_status, error_message, created_at, updated_at, processed_at "
-                "FROM knowledges WHERE id = :id AND deleted_at IS NULL LIMIT 1"
+                "FROM knowledges WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL LIMIT 1"
             ),
-            {"id": document_id},
+            {"id": document_id, "tid": int(principal.tenant_id)},
         )
     ).mappings().first()
-    if row is None:
-        return {"success": False, "error": {"code": 1004, "message": "文档不存在"}}
+    await _require_doc_read(session, principal, row)
     cc = await _count_chunks(session, document_id)
     return {"success": True, "data": {"document": _doc_model(row, cc), "task": None}}
+
+
+# --------------------------------------------- A-06+ 正文 / 原文件（供「查看」用）
+#
+# 2026-12-10 新增：空间内文档此前只能看到元信息（名称/类型/片段/状态），
+# 点不进内容，用户没法确认自己传的是什么。
+# 这里补两个只读接口：
+#   - /documents/{id}/content：把 chunks 按序号拼成全文。任何格式都能看，
+#     因为解析结果已经入库，不需要前端再解析 docx/pdf；
+#   - /documents/{id}/raw：原文件字节流，供「下载后用本地程序打开」。
+# 两者都强制带 tenant_id 过滤，避免跨租户读到别人的文档。
+
+
+@router.get("/documents/{document_id}/content", summary="文档正文（chunks 拼接）")
+async def get_document_content(
+    document_id: str,
+    principal: AuthPrincipal = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    tid = int(principal.tenant_id)
+    row = (
+        await session.execute(
+            text(
+                "SELECT id, knowledge_base_id, title, file_name, file_type, file_size, parse_status "
+                "FROM knowledges WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL LIMIT 1"
+            ),
+            {"id": document_id, "tid": tid},
+        )
+    ).mappings().first()
+    await _require_doc_read(session, principal, row)
+
+    parts = (
+        await session.execute(
+            text(
+                "SELECT content FROM chunks WHERE knowledge_id = :k AND tenant_id = :tid "
+                "ORDER BY chunk_index"
+            ),
+            {"k": document_id, "tid": tid},
+        )
+    ).all()
+    texts = [str(p[0] or "") for p in parts]
+    body = "\n".join(t for t in texts if t)
+    return {
+        "success": True,
+        "data": {
+            "document_id": row["id"],
+            "space_id": row["knowledge_base_id"],
+            "name": row["title"] or row["file_name"],
+            "file_type": row["file_type"],
+            "size": int(row["file_size"] or 0),
+            "status": _status_of(row["parse_status"]),
+            "chunk_count": len(texts),
+            "chars": len(body),
+            # 解析后正文：分片按 chunk_index 顺序拼接，保留原始换行
+            "text": body,
+        },
+    }
+
+
+@router.get("/documents/{document_id}/raw", summary="原文件下载（供本地程序打开）")
+async def get_document_raw(
+    document_id: str,
+    principal: AuthPrincipal = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+):
+    tid = int(principal.tenant_id)
+    row = (
+        await session.execute(
+            text(
+                "SELECT id, knowledge_base_id, title, file_name, file_type, file_path FROM knowledges "
+                "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL LIMIT 1"
+            ),
+            {"id": document_id, "tid": tid},
+        )
+    ).mappings().first()
+    await _require_doc_read(session, principal, row)
+
+    raw_path = str(row["file_path"] or "").strip()
+    if not raw_path:
+        raise not_found("该文档没有落盘源文件，无法下载")
+
+    path = Path(raw_path).resolve()
+    # 防目录穿越：只允许读存储根目录之内的文件
+    root = (await _storage_root(session, tid)).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        raise forbidden("源文件路径非法") from None
+    if not path.is_file():
+        raise not_found("源文件不存在（可能已被清理）")
+
+    filename = str(row["file_name"] or row["title"] or path.name)
+    return FileResponse(str(path), filename=filename)
 
 
 # ------------------------------------------------------- A-07 解析状态 / A-08 重试
@@ -582,13 +841,12 @@ async def get_parse_status(
         await session.execute(
             text(
                 "SELECT id, knowledge_base_id, parse_status, error_message, updated_at "
-                "FROM knowledges WHERE id = :id AND deleted_at IS NULL LIMIT 1"
+                "FROM knowledges WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL LIMIT 1"
             ),
-            {"id": document_id},
+            {"id": document_id, "tid": int(principal.tenant_id)},
         )
     ).mappings().first()
-    if row is None:
-        return {"success": False, "error": {"code": 1004, "message": "文档不存在"}}
+    await _require_doc_read(session, principal, row)
     return {
         "success": True,
         "data": {
@@ -596,8 +854,7 @@ async def get_parse_status(
             "space_id": row["knowledge_base_id"],
             "status": _status_of(row["parse_status"]),
             "parser": None,
-            "attempt": 1,
-            "max_attempts": 3,
+            # 同上：不返回写死的尝试次数，避免前端展示「尝试 1/3」这种假数据
             "chunk_count": await _count_chunks(session, document_id),
             "error": row["error_message"],
             "task": None,
@@ -621,48 +878,54 @@ async def reparse_document(
         await session.execute(
             text(
                 "SELECT id, knowledge_base_id, file_path, parse_status FROM knowledges "
-                "WHERE id = :id AND deleted_at IS NULL LIMIT 1"
+                "WHERE id = :id AND tenant_id = :tid AND deleted_at IS NULL LIMIT 1"
             ),
-            {"id": document_id},
+            {"id": document_id, "tid": tid},
         )
     ).mappings().first()
     if row is None:
-        return {"success": False, "error": {"code": 1004, "message": "文档不存在"}}
+        raise not_found("文档不存在")
+    # 2026-12-12 审查修复 H5-2：空间级写门禁（同 A-05），在探文件 / 改状态 / 排解析之前
+    try:
+        await resolve_kb_access(
+            session, principal, row["knowledge_base_id"], required_role="editor"
+        )
+    except KBAccessDenied:
+        raise forbidden("当前空间角色无权重新解析该文档") from None
 
     # 演示数据（kn_demo_*）的 file_path 是相对路径且没有落盘文件；直接重解析会把
     # 状态打成 failed，等于把演示文档弄坏。因此先探文件，不存在就原样返回、不改状态。
-    source = Path(str(row["file_path"] or ""))
-    if not source.is_absolute():
-        source = Path.cwd() / source
-    if not source.exists():
-        return {
-            "success": False,
-            "error": {
-                "code": 1005,
-                "message": "原始文件不可用（该文档没有落盘源文件，无法重新解析）",
-            },
-            "data": {"document_id": document_id, "status": _status_of(row["parse_status"])},
-        }
+    # 2026-12-12 H5-3：空 file_path 时 Path('') 即 cwd，exists() 为真，曾把无源文件的文档真的重解析。
+    # 改为「必须是实际存在的文件」（相对路径仍按进程 cwd 解析）；判定在改 parse_status / 派后台任务之前。
+    file_path = str(row["file_path"] or "").strip()
+    if not file_path or not Path(file_path).is_file():
+        # 2026-12-12 H5-2：原先 200 + success:false，改为标准 409 / 1005（状态冲突），文案不变。
+        raise conflict(
+            "原始文件不可用（该文档没有落盘源文件，无法重新解析）",
+            details={"document_id": document_id, "status": _status_of(row["parse_status"])},
+        )
 
     await session.execute(
         text(
             "UPDATE knowledges SET parse_status = 'pending', error_message = NULL, "
-            "updated_at = now() WHERE id = :id"
+            "updated_at = now() WHERE id = :id AND tenant_id = :tid"
         ),
-        {"id": document_id},
+        {"id": document_id, "tid": tid},
     )
     await session.commit()
 
-    parsed = await _run_parse_pipeline(
-        session, tid, document_id, str(row["knowledge_base_id"]), str(row["file_path"] or "")
+    # 与上传一致：重试也只重置为 pending 并排后台解析，接口立即返回，
+    # 避免同一个文档再次因同步向量化而把请求卡到超时。
+    schedule_parse(
+        tid, document_id, str(row["knowledge_base_id"]), str(row["file_path"] or "")
     )
     return {
         "success": True,
         "data": {
             "document_id": document_id,
-            "status": _status_of(parsed["status"]),
+            "status": "pending",
             "task": None,
-            "parser": parsed.get("parser"),
+            "parser": None,
             "chunk_count": await _count_chunks(session, document_id),
         },
     }

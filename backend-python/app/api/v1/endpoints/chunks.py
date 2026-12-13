@@ -71,7 +71,7 @@ _CHUNK_COLUMNS = """
     content_revision, index_status, chunk_index, is_enabled, flags, status,
     start_at, end_at, pre_chunk_id, next_chunk_id, chunk_type, parent_chunk_id,
     relation_chunks, indirect_relation_chunks, metadata, content_hash, image_info,
-    last_editor_id, created_at, updated_at, source_locators
+    last_editor_id, created_at, updated_at, source_locators, error_message
 """
 
 
@@ -97,7 +97,7 @@ def _to_chunk(row: Any) -> dict[str, Any]:
     """对齐 types.Chunk 的 JSON 形态。"""
     payload: dict[str, Any] = {
         "id": row["id"],
-        "seq_id": int(row["seq_id"]),
+        "seq_id": int(row["seq_id"] or 0),
         "tenant_id": int(row["tenant_id"]),
         "knowledge_id": row["knowledge_id"],
         "knowledge_base_id": row["knowledge_base_id"],
@@ -105,6 +105,7 @@ def _to_chunk(row: Any) -> dict[str, Any]:
         "content": row["content"],
         "content_revision": int(row["content_revision"] or 0),
         "index_status": row["index_status"],
+        "error_message": row["error_message"],
         "chunk_index": int(row["chunk_index"]),
         "is_enabled": bool(row["is_enabled"]),
         "flags": int(row["flags"] or 0),

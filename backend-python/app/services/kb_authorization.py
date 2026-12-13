@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import forbidden
 from app.repositories import kb_access_repo
 from app.repositories.kb_access_repo import (
+    KB_ROLE_LEVEL,
     KBAccessLookupError,
     get_kb_member_role,
     get_knowledge_base,
@@ -331,6 +332,55 @@ async def require_kb_delete_access(
     if not ok or not kb_role_satisfies(member_role, REQUIRED_DELETE):
         raise KBAccessDenied(_MSG_PERMISSION_DENIED)
 
+    return kb
+
+
+async def require_kb_role_access(
+    session: AsyncSession,
+    principal: Any,
+    kb_id: str,
+    required_role: str,
+) -> dict[str, Any]:
+    """空间级角色门禁（2026-12-12 H5-2 新增；与 update / delete 两个旧门禁并存、互不影响）。
+
+    旧门禁带「归属层」（OwnedKBOrAdmin：非创建者的 contributor 一律 403），
+    导致 kb_members 里明确授予 editor 的成员连自己上传的文档都删不掉。
+    本函数只看「工作空间 owner」与「kb_members 授权级别」两件事：
+
+    0. 身份缺失 / API Key synthetic（system- 前缀）-> KBAccessDenied（403）；
+    1. kb 不存在或已软删 -> KBAccessNotFound（404）；
+    2. 跨租户 -> KBAccessNotFound（404，与不存在同形，防枚举）；
+    3. 工作空间 owner -> 直通；
+       工作空间 admin **不**直通，仍须 kb_members 授权（H4 定稿：工作空间角色与
+       空间授权正交，Admin 不绕过；这是对 H5-2 任务书 2.4 第 3 条的有意偏离）；
+    4. 其余 -> kb_members live 行级别 >= required_role（KB_ROLE_LEVEL），否则 403；
+    任何 DB 异常 -> KBAccessDenied（fail-closed，不泄露 SQL）。
+    """
+    if required_role not in KB_ROLE_LEVEL:
+        raise KBAccessDenied()
+    tenant_id = _tenant_of(principal)
+    user_id = _user_of(principal)
+    role = _role_of(principal)
+
+    if tenant_id <= 0 or not user_id or user_id.startswith(SYNTHETIC_USER_PREFIX):
+        raise KBAccessDenied()
+
+    try:
+        kb = await get_knowledge_base_by_id(session, kb_id)
+    except Exception:  # noqa: BLE001 - fail-closed，不泄露 SQL 细节
+        raise KBAccessDenied() from None
+    if kb is None or int(kb.get("tenant_id") or 0) != tenant_id:
+        raise KBAccessNotFound()
+
+    if role == ROLE_OWNER:
+        return kb
+
+    try:
+        member_role, ok = await get_kb_member_role(session, kb_id, user_id)
+    except Exception:  # noqa: BLE001 - fail-closed
+        raise KBAccessDenied() from None
+    if not ok or not kb_role_satisfies(member_role, required_role):
+        raise KBAccessDenied(_MSG_PERMISSION_DENIED)
     return kb
 
 

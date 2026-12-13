@@ -27,6 +27,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   askStream,
+  deleteSession,
   listSessionMessages,
   listSessions,
   uploadAttachment,
@@ -44,6 +45,16 @@ import type {
 /** 引用到文书起草时落盘的 localStorage 键（与法律检索页约定一致）。 */
 const CITED_BASIS_KEY = 'kh_cited_basis'
 
+/** 一条用户消息里携带的附件（每个附件在界面上独占一个消息位）。 */
+interface MessageAttachment {
+  name: string
+  kind: 'text' | 'image'
+  /** 解析出的正文字数（仅展示用） */
+  chars?: number
+  /** 本地预览地址：仅本轮发送时由 File 生成，历史回放没有（后端不存原图） */
+  previewUrl?: string
+}
+
 /** 消息在 UI 层的形态（契约无消息模型，纯本地渲染结构）。 */
 interface ChatMessage {
   /** 本地消息 ID */
@@ -52,6 +63,8 @@ interface ChatMessage {
   content: string
   /** 该条回答的引用清单 */
   citations: CitationItem[]
+  /** 本条用户消息携带的附件（历史从 messages.attachments 还原） */
+  attachments?: MessageAttachment[]
   /** 是否已收到 citations 事件（用于区分「暂无引用」与「还没到」） */
   citationsSettled?: boolean
   /** 仍在流式接收中 */
@@ -357,6 +370,52 @@ function rememberConversation(): void {
   persistConversations()
 }
 
+/**
+ * 删除一条历史会话。
+ *
+ * 关键：必须真的调后端删除接口。此前这里只做 `conversationList.filter()` +
+ * `persistConversations()`，数据库记录原封不动；而页面挂载时
+ * `syncConversationsFromServer()` 以库为准补齐缺失项，于是「删掉的对话一刷新又回来」。
+ *
+ * 删除失败时**不在本地移除**：只删本地会造成"看起来删掉了、刷新又出现"的假象。
+ */
+async function removeConversation(item: QaConversationItem): Promise<void> {
+  if (streaming.value) {
+    showToast('正在生成回答，请先停止或等待完成')
+    return
+  }
+  // 纯本地条目（还没落库，key 形如 local-xxx）没有服务端记录，只删本地
+  const id = item.conversationId || (/^local-/.test(item.key) ? '' : item.key)
+  if (!id) {
+    conversationList.value = conversationList.value.filter((c) => c.key !== item.key)
+    persistConversations()
+    showToast('已删除该对话')
+    return
+  }
+  try {
+    await deleteSession(id)
+  } catch (err) {
+    showToast(`删除失败：${(err as Error)?.message || '未知错误'}`)
+    return
+  }
+  conversationList.value = conversationList.value.filter(
+    (c) => c.key !== item.key && c.conversationId !== id
+  )
+  persistConversations()
+  // 删的正是当前打开的会话：就地清空。
+  // 这里不能调 newChat()，因为它会把当前会话重新 rememberConversation() 登记回历史。
+  if (conversationId.value === id) {
+    conversationId.value = ''
+    messageId.value = ''
+    conversationStartedAt.value = ''
+    messages.value = []
+    askError.value = ''
+    streamText.value = ''
+    streamId.value = ''
+  }
+  showToast('已删除该对话')
+}
+
 /** 历史回放：正在加载某个会话的历史消息。 */
 const loadingHistory = ref(false)
 
@@ -371,13 +430,26 @@ function toChatMessage(row: {
   role: string
   content: string | null
   knowledge_references?: CitationItem[] | null
+  attachments?: Array<{ name?: string; kind?: string; chars?: number }> | null
 }): ChatMessage {
   const role: 'user' | 'assistant' = row.role === 'user' ? 'user' : 'assistant'
   const refs = Array.isArray(row.knowledge_references) ? row.knowledge_references : []
+  // 历史附件：后端只存 name/kind/chars，没有原图，因此不提供 previewUrl，
+  // 渲染时自动降级为文件卡片（见模板 attach-bubble 的 v-else 分支）。
+  const atts: MessageAttachment[] = Array.isArray(row.attachments)
+    ? row.attachments
+        .filter((a) => a && (a.name || a.kind))
+        .map((a) => ({
+          name: String(a?.name ?? '附件'),
+          kind: (a?.kind === 'image' ? 'image' : 'text') as 'text' | 'image',
+          chars: Number(a?.chars ?? 0) || undefined
+        }))
+    : []
   return {
     id: row.id,
     role,
     content: row.content ?? '',
+    attachments: atts,
     citations: refs.map((c, i) => ({
       index: Number(c?.index ?? i + 1),
       document_id: c?.document_id ?? null,
@@ -386,7 +458,13 @@ function toChatMessage(row: {
       seq: c?.seq ?? null,
       snippet: String(c?.snippet ?? ''),
       locator_ok: Boolean(c?.locator_ok),
-      locator: c?.locator ?? {}
+      locator: c?.locator ?? {},
+      /**
+       * 2026-12-10：历史消息的重建必须带上 cited，否则刷新后
+       * 引用区永远显示「已引用 0」、所有片段都被弱化成虚线。
+       * 旧数据没有这个字段时保持 undefined（不弱化，标题按 0 计）。
+       */
+      cited: typeof c?.cited === 'boolean' ? c.cited : undefined
     })),
     citationsSettled: true,
     streaming: false
@@ -455,6 +533,8 @@ interface PendingAttachment extends QaAttachment {
   key: string
   uploading?: boolean
   error?: string
+  /** 图片本地预览地址（objectURL，仅本轮有效，刷新后失效） */
+  previewUrl?: string
 }
 const attachments = ref<PendingAttachment[]>([])
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -495,19 +575,26 @@ function onPaste(event: ClipboardEvent): void {
 async function addFiles(files: File[]): Promise<void> {
   for (const file of files) {
     const key = `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    const isImage = file.type.startsWith('image/')
     const row: PendingAttachment = {
       key,
-      kind: file.type.startsWith('image/') ? 'image' : 'text',
+      kind: isImage ? 'image' : 'text',
       name: file.name,
       size: file.size,
       text: '',
-      uploading: true
+      uploading: true,
+      // 图片留一份本地预览地址，发送后气泡里能显示缩略图（后端不存原图）
+      previewUrl: isImage ? URL.createObjectURL(file) : undefined
     }
     attachments.value = [...attachments.value, row]
     try {
       const parsed = await uploadAttachment(file)
+      // 注意：parsed 是后端返回的解析结果，不含本地预览地址，
+      // 直接展开会覆盖掉 previewUrl，导致气泡里的图片缩略图退化成文件卡片。
       attachments.value = attachments.value.map((a) =>
-        a.key === key ? { ...parsed, key, uploading: false } : a
+        a.key === key
+          ? { ...parsed, key, uploading: false, previewUrl: a.previewUrl }
+          : a
       )
     } catch (e) {
       const message = e instanceof Error ? e.message : '附件解析失败'
@@ -523,11 +610,9 @@ function removeAttachment(key: string): void {
   attachments.value = attachments.value.filter((a) => a.key !== key)
 }
 
-/** 可用于提交的附件（已解析且无错误）。 */
-function usableAttachments(): Array<{ name: string; kind: string; text: string }> {
-  return attachments.value
-    .filter((a) => !a.uploading && !a.error && a.text.trim())
-    .map((a) => ({ name: a.name, kind: a.kind, text: a.text }))
+/** 可用于提交的附件（已解析且无错误）。返回完整行以便发送后按 key 精确移除。 */
+function usableAttachments(): PendingAttachment[] {
+  return attachments.value.filter((a) => !a.uploading && !a.error && a.text.trim())
 }
 
 async function runStream(question: string): Promise<void> {
@@ -541,12 +626,22 @@ async function runStream(question: string): Promise<void> {
   const controller = new AbortController()
   abortController = controller
 
-  // 1) 立刻把用户消息与空的 assistant 消息 push 进列表，界面不等首帧就有反馈
+  // 1) 先取出本轮要随消息发出的附件（发送后待发区会立即清空）
+  const ready = usableAttachments()
+
+  // 2) 立刻把用户消息与空的 assistant 消息 push 进列表，界面不等首帧就有反馈。
+  //    附件挂在这条用户消息上，渲染时每个附件独占一个消息位（见模板 attach-bubble）。
   const userMessage: ChatMessage = {
     id: makeLocalId('u'),
     role: 'user',
     content: question,
-    citations: []
+    citations: [],
+    attachments: ready.map((a) => ({
+      name: a.name,
+      kind: a.kind,
+      chars: a.text.length,
+      previewUrl: a.previewUrl
+    }))
   }
   const assistantId = makeLocalId('a')
   const assistantMessage: ChatMessage = {
@@ -561,16 +656,26 @@ async function runStream(question: string): Promise<void> {
   messages.value = [...messages.value, userMessage, assistantMessage]
   scheduleScroll()
 
-  // 2) 首次提问不带 conversation_id；后续带上之前 meta 拿到的值续接同一会话
+  // 3) 首次提问不带 conversation_id；后续带上之前 meta 拿到的值续接同一会话
   const req: AskRequest & { attachments?: Array<{ name: string; kind: string; text: string }> } = {
     question,
     space_ids: selectedSpaceIds.value.length > 0 ? [...selectedSpaceIds.value] : undefined,
     conversation_id: conversationId.value || null,
     citations_enabled: true
   }
-  // 附件上下文：后端 _build_prompt 会作为【附件】段落拼进 prompt
-  const atts = usableAttachments()
-  if (atts.length) req.attachments = atts
+  // 附件上下文：后端 _build_prompt 会作为【附件】段落拼进 prompt，
+  // 并按同样的 name/kind 写进 messages.attachments，供历史回放还原附件消息。
+  if (ready.length) {
+    req.attachments = ready.map((a) => ({ name: a.name, kind: a.kind, text: a.text }))
+    // 2026-12-10 修复「图片已上传却没进对话、还停在问答界面」：
+    // 附件随本轮提问一次性消费，提交后必须立即从待发区移除，原因有两个——
+    //   1) 此前从不清空，解析成功的附件卡片一直挂在输入框上方，看上去像没发出去；
+    //   2) usableAttachments() 每轮都会再取一次，导致同一份附件被重复附加到之后
+    //      每一轮提问，污染后续问答的上下文。
+    // 仍在解析中（uploading）或解析失败（error）的保留在待发区，不静默丢弃。
+    const sentKeys = new Set(ready.map((a) => a.key))
+    attachments.value = attachments.value.filter((a) => !sentKeys.has(a.key))
+  }
 
   /** 统一事件分发：meta / delta / citations / done / error（与后端实际推送一致）。 */
   const handleEvent = (event: QaStreamEvent): void => {
@@ -717,6 +822,33 @@ function citationLabel(citation: CitationItem): string {
   if (loc) return `${citation.document_name} · ${loc}`
   if (typeof citation.seq === 'number') return `${citation.document_name} · 片段 ${citation.seq}`
   return citation.document_name
+}
+
+/** 答案真正引用了多少条召回片段（后端逐条标注 cited）。 */
+function citedCountOf(m: { citations: CitationItem[] }): number {
+  return m.citations.filter((c) => c.cited).length
+}
+
+/**
+ * 只列「答案真正引用过」的条目（2026-12-11）。
+ *
+ * 此前「引用来源」把召回结果全量列出（含 cited=false 的），于是一条都没用到时
+ * 仍然挂着 5 条无关文档 —— 和正文「资料中未提及」自相矛盾，会误导评审。
+ *
+ * 2026-12-11 第二轮：连「可展开的低相关召回」也去掉。用户明确指出，
+ * 问住房公积金第十八条却把《监察法实施条例》《网络名誉权侵权》列出来，
+ * 与事实完全不符。检索没命中就是没命中，不该把沾边的文档摆出来凑数。
+ * 现在：有引用只列被引用的；一条都没有就只写一行提示。
+ */
+function citedItemsOf(m: { citations: CitationItem[] }): CitationItem[] {
+  return m.citations.filter((c) => c.cited)
+}
+
+/** chip 悬浮提示：区分「已被答案引用」与「仅召回」。 */
+function citationTitle(citation: CitationItem): string {
+  const base = citationLabel(citation)
+  if (citation.cited === undefined) return base
+  return citation.cited ? `${base}（已被答案引用）` : `${base}（仅召回，未被答案引用）`
 }
 
 /**
@@ -888,7 +1020,11 @@ onBeforeUnmount(() => {
           <!-- 当前会话（标题=第一个问题；按用户要求不显示时间/条数） -->
           <div v-if="currentConversationTitle" class="qa-conv-item active">
             <b>{{ currentConversationTitle }}</b>
-            <span class="qa-conv-del" title="删除会话（清空当前对话）" @click.stop="newChat">🗑</span>
+            <span
+              class="qa-conv-del"
+              title="删除该会话"
+              @click.stop="removeConversation({ key: conversationId, title: currentConversationTitle, conversationId })"
+            >🗑</span>
           </div>
 
           <!-- 历史会话：每次「新建对话」往下追加一条，不覆盖 -->
@@ -903,7 +1039,7 @@ onBeforeUnmount(() => {
             <span
               class="qa-conv-del"
               title="删除该会话记录"
-              @click.stop="conversationList = conversationList.filter((c) => c.key !== item.key); persistConversations()"
+              @click.stop="removeConversation(item)"
             >🗑</span>
           </div>
         </div>
@@ -951,8 +1087,31 @@ onBeforeUnmount(() => {
               <div class="msg-col">
                 <b class="msg-name">{{ m.role === 'user' ? '你' : '知港助手' }}</b>
 
-                <!-- 气泡正文 -->
-                <div class="msg-bubble">
+                <!-- 附件气泡：一个图片 / 一个附件独占一个消息位（本轮有本地缩略图，历史回放降级为文件卡片） -->
+                <template v-if="m.role === 'user' && m.attachments && m.attachments.length">
+                  <div
+                    v-for="(a, ai) in m.attachments"
+                    :key="`${m.id}_att_${ai}`"
+                    class="msg-bubble attach-bubble"
+                  >
+                    <img
+                      v-if="a.kind === 'image' && a.previewUrl"
+                      :src="a.previewUrl"
+                      :alt="a.name"
+                      class="attach-thumb"
+                    />
+                    <div v-else class="attach-file">
+                      <span class="attach-ico">{{ a.kind === 'image' ? '🖼' : '📄' }}</span>
+                      <span class="attach-name" :title="a.name">{{ a.name }}</span>
+                      <span class="attach-meta">
+                        {{ a.chars ? `${a.chars} 字` : a.kind === 'image' ? '图片' : '附件' }}
+                      </span>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- 气泡正文（用户消息若只有附件、没有文字，则不渲染空气泡） -->
+                <div v-if="m.role !== 'user' || !!m.content" class="msg-bubble">
                   {{ m.streaming && streamId === m.id ? streamText : m.content
                   }}<span v-if="m.streaming" class="muted">▍</span>
                 </div>
@@ -968,33 +1127,40 @@ onBeforeUnmount(() => {
                     已停止生成
                   </div>
 
-                  <!-- 引用列表：locator_ok=true 才可点开原文 -->
+                  <!-- 引用区：只展示「答案真正引用」的资料；无关召回一律不展示 -->
                   <div v-if="m.role === 'assistant' && m.citations.length" style="margin-top: 8px">
-                    <div class="muted" style="font-size: 12px; margin-bottom: 5px">
-                      引用来源（{{ m.citations.length }}）· 点击查看原文
-                    </div>
-                    <div style="display: flex; flex-wrap: wrap; gap: 7px">
-                      <span
-                        v-for="(c, ci) in m.citations"
-                        :key="`${m.id}_cite_${ci}`"
-                        class="cite-chip"
-                        :style="{ cursor: canOpenSource(c) ? 'pointer' : 'default' }"
-                        :title="citationLabel(c)"
-                        @click="openCitation(c)"
-                      >
-                        <svg style="width: 12px; height: 12px"><use href="#i-link" /></svg>
-                        {{ citationLabel(c) }}
-                      </span>
+                    <template v-if="citedCountOf(m) > 0">
+                      <div class="muted" style="font-size: 12px; margin-bottom: 5px">
+                        引用来源（{{ citedCountOf(m) }}）· 点击查看原文
+                      </div>
+                      <div style="display: flex; flex-wrap: wrap; gap: 7px">
+                        <span
+                          v-for="(c, ci) in citedItemsOf(m)"
+                          :key="`${m.id}_cite_${ci}`"
+                          class="cite-chip"
+                          :style="{ cursor: canOpenSource(c) ? 'pointer' : 'default' }"
+                          :title="citationTitle(c)"
+                          @click="openCitation(c)"
+                        >
+                          <svg style="width: 12px; height: 12px"><use href="#i-link" /></svg>
+                          {{ citationLabel(c) }}
+                        </span>
+                      </div>
+                    </template>
+
+                    <!-- 一条都没被采用（典型是「资料中未提及」）：只写一行，不列任何无关文档 -->
+                    <div v-else class="muted" style="font-size: 12px">
+                      本次未检索到可引用的资料
                     </div>
                   </div>
 
-                  <!-- 无引用空态：citations 事件已到但 count=0 -->
+                  <!-- 无召回空态：检索本身没命中 -->
                   <div
                     v-else-if="m.role === 'assistant' && m.citationsSettled && !m.streaming"
                     class="muted"
                     style="margin-top: 8px; font-size: 12px"
                   >
-                    本次回答无可引用原文
+                    本次检索未命中知识库资料
                   </div>
 
                   <!-- 复用冻结件的闭环动作区 -->
@@ -1256,6 +1422,42 @@ onBeforeUnmount(() => {
   border-bottom-right-radius: 4px;
 }
 
+/* 附件气泡：每个附件单独一个气泡，占独立消息位；图片气泡内缩边距让缩略图贴边 */
+.attach-bubble {
+  padding: 6px;
+  margin-bottom: 8px;
+}
+.attach-thumb {
+  display: block;
+  max-width: 260px;
+  max-height: 200px;
+  border-radius: 9px;
+  object-fit: cover;
+}
+.attach-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  font-size: calc(12px + var(--fs, 0px));
+}
+.attach-ico {
+  font-size: 18px;
+  line-height: 1;
+  flex: none;
+}
+.attach-name {
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.attach-meta {
+  flex: none;
+  opacity: 0.72;
+}
+
 /* 气泡下方区域：引用、动作、失败提示都限制在气泡同宽范围内 */
 .msg-extra {
   max-width: 100%;
@@ -1269,4 +1471,7 @@ body.light .qa-msg.is-ai .msg-bubble {
   color: #1c2a22;
 }
 
+/* 2026-12-10：不再对「未被引用」的片段做视觉弱化。
+   用户明确要求所有片段保持同一亮度（此前用虚线与半透明区分，观感偏灰）。
+   「哪几条被答案引用」只保留在悬浮提示里，不影响整体视觉。 */
 </style>

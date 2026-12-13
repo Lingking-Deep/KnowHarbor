@@ -33,6 +33,9 @@ const loading = ref<boolean>(false)
  */
 const demoHint = import.meta.env.VITE_DEMO_HINT as string | undefined
 
+/** 2026-12-09：令牌失效被送回登录页时，给出明确原因而不是让用户以为系统坏了。 */
+const expiredNotice = route.query.expired === '1' ? '登录状态已失效，请重新登录' : ''
+
 /** 提交登录。 */
 async function handleSubmit(): Promise<void> {
   error.value = ''
@@ -99,6 +102,7 @@ async function handleSubmit(): Promise<void> {
           />
         </div>
 
+        <div v-if="expiredNotice && !error" class="login-err">{{ expiredNotice }}</div>
         <div v-if="error" class="login-err">{{ error }}</div>
 
         <button class="btn login-submit" type="submit" :disabled="loading">

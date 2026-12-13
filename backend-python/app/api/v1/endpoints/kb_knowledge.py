@@ -324,7 +324,7 @@ async def _load_tags(
         grouped.setdefault(r["knowledge_id"], []).append(
             {
                 "id": r["id"],
-                "seq_id": int(r["seq_id"]),
+                "seq_id": int(r["seq_id"] or 0),
                 "tenant_id": int(r["tenant_id"]),
                 "knowledge_base_id": r["knowledge_base_id"],
                 "name": r["name"],
@@ -532,7 +532,7 @@ async def list_kb_tags(
     items = [
         {
             "id": r["id"],
-            "seq_id": int(r["seq_id"]),
+            "seq_id": int(r["seq_id"] or 0),
             "tenant_id": int(r["tenant_id"]),
             "knowledge_base_id": r["knowledge_base_id"],
             "name": r["name"],

@@ -341,6 +341,8 @@ export const EN: Record<string, string> = {
   "命中片段": "Matched chunk",
   "文档详情加载失败，以下为命中片段": "Failed to load document details; showing the matched chunk instead",
   "相似度": "Score",
+  "关键词匹配度": "Keyword match",
+  "评分": "Score",
   "已完成审查": "Review complete",
   "审查中": "Under review",
   "审查失败": "Review failed",

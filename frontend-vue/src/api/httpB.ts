@@ -11,17 +11,23 @@
  * 与 httpA 的差异仅在 baseURL 与 timeout；拦截逻辑保持一致，
  * 共用 ApiError / ApiEnvelope 语义，避免两套错误处理分叉。
  */
-import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig } from 'axios'
-import { ApiError, getToken } from './httpA'
+import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig, type InternalAxiosRequestConfig } from 'axios'
+import { ApiError, getToken, refreshTokenOnce, handleUnauthorized } from './httpA'
 
 /**
  * 允许后端 B 自带业务码但 code 非 0 的响应体被正确识别。
  * （与 httpA 同构，故复用 ApiError。）
  */
 function extractMessage(error: AxiosError): string {
-  const data = error.response?.data as { message?: string } | undefined
-  if (data && typeof data.message === 'string' && data.message) {
-    return data.message
+  const data = error.response?.data as
+    | { message?: string; error?: { message?: string } | string }
+    | undefined
+  if (data) {
+    if (typeof data.message === 'string' && data.message) return data.message
+    if (typeof data.error === 'string' && data.error) return data.error
+    if (data.error && typeof data.error === 'object' && typeof data.error.message === 'string') {
+      return data.error.message
+    }
   }
   if (error.code === 'ECONNABORTED') {
     // 解析慢是已知情况，超时文案给出更具体的指引
@@ -32,6 +38,9 @@ function extractMessage(error: AxiosError): string {
   }
   return error.message || '请求失败'
 }
+
+/** 标记「已重放过一次」的自定义字段。 */
+type RetriableConfig = InternalAxiosRequestConfig & { __khRetried?: boolean }
 
 /**
  * 创建后端 B 的 axios 实例。
@@ -74,11 +83,29 @@ httpB.interceptors.response.use(
     }
     throw new ApiError(body.message || '业务处理失败', response.status, body.code ?? -1, body)
   },
-  (error: AxiosError) => {
+  async (error: AxiosError) => {
     const status = error.response?.status ?? 0
     const payload = error.response?.data ?? null
     const body = payload as { code?: number } | null
     const code = body && typeof body.code === 'number' ? body.code : -1
+
+    // ---- 401 自动续期（2026-12-09）：与 httpA 同构 ----
+    // 后端 B 与 A 共用同一套登录态，令牌过期时同样需要先续期再重放，
+    // 否则合同 / 文书 / 案件页会在令牌过期后整体报错。
+    const config = error.config as RetriableConfig | undefined
+    if (status === 401 && config && !config.__khRetried) {
+      config.__khRetried = true
+      const newToken = await refreshTokenOnce()
+      if (newToken) {
+        config.headers.set('Authorization', `Bearer ${newToken}`)
+        return httpB.request(config)
+      }
+      handleUnauthorized()
+      return Promise.reject(
+        new ApiError('登录状态已失效，请重新登录', 401, code, payload, true)
+      )
+    }
+
     return Promise.reject(new ApiError(extractMessage(error), status, code, payload))
   }
 )

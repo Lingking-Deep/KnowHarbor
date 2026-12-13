@@ -206,9 +206,9 @@ function rowChunkCount(row: DocumentWithSpace): number {
 /**
  * 「尝试次数 / 上限」文案。
  *
- * A-03 空间详情里的文档行只有 document_id/name/doc_type/status/chunk_count/created_at，
- * 没有 attempt / max_attempts（那是 A-06 文档详情的字段）。所以列表快照阶段显示 “—”，
- * 只有上传/重试后 A-07 回填了实时状态时才显示真实次数，绝不拼出 `undefined/undefined`。
+ * 2026-12-10：后端 knowledges 表没有尝试次数字段，此前 A-03/A-07 都写死返回
+ * `attempt=1 / max_attempts=3`，导致每行都显示「尝试 1/3」这种假数据。
+ * 后端已不再返回这两个键，这里如实显示为空 —，模板据此整段隐藏。
  */
 function attemptLabel(row: DocumentWithSpace): string {
   const live = liveStatus.value[row.document_id]
@@ -383,7 +383,13 @@ async function uploadOne(spaceId: number | string, file: File, key: string): Pro
         errorMessage: res.document.error ?? null
       })
 
-      if (res.document.status !== 'ready' && res.document.status !== 'failed') {
+      // 终态包含 parsed：后端成功态是 parsed，只认 ready 会让轮询空转到超时
+      if (
+        res.document.status !== 'ready' &&
+        res.document.status !== 'parsed' &&
+        res.document.status !== 'failed'
+      ) {
+        // 解析已改为后端后台任务，大文件可能耗时数分钟，轮询上限放宽到 5 分钟
         await pollUploadUntilSettled(
           docId,
           (tick) => {
@@ -395,16 +401,16 @@ async function uploadOne(spaceId: number | string, file: File, key: string): Pro
             })
           },
           900,
-          60_000
+          300_000
         )
       }
 
       // 上传 / 解析结束：刷新列表，把新行并入表格
       await loadAll()
 
-      // 成功项 1.5s 后自动收起，失败项保留供用户重试
+      // 成功项 1.5s 后自动收起（后端成功态是 parsed，不能只认 ready），失败项保留供用户重试
       const finished = uploading.value.find((item) => item.key === key)
-      if (finished && finished.status === 'ready') {
+      if (finished && (finished.status === 'ready' || finished.status === 'parsed')) {
         setTimeout(() => {
           uploading.value = uploading.value.filter((item) => item.key !== key)
         }, 1500)
@@ -472,7 +478,7 @@ async function handleRetry(documentId: string): Promise<void> {
         }
       },
       900,
-      60_000
+      300_000
     )
     await loadAll()
   } catch (err) {
@@ -634,7 +640,9 @@ const failedCount = computed<number>(
             <td>
               {{ row.name }}
               <div class="muted" style="font-size: 11px">
-                片段 {{ rowChunkCount(row) }} · 解析器 {{ rowParser(row) }} · 尝试 {{ attemptLabel(row) }}
+                片段 {{ rowChunkCount(row) }} · 解析器 {{ rowParser(row) }}<template
+                  v-if="attemptLabel(row) !== '—'"
+                > · 尝试 {{ attemptLabel(row) }}</template>
               </div>
             </td>
             <td>{{ typeLabel(row) }}</td>

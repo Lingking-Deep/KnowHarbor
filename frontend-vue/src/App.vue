@@ -9,7 +9,8 @@
  *      避免「设置里是深色、登录后页面还是上次缓存的浅色」这种不一致）；
  *   4. 登录页不走 AppShell（无侧栏 / 顶栏），其余页面套 AppShell 布局。
  */
-import { onMounted, watch } from 'vue'
+import { onMounted, onUnmounted, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import AppShell from '@/components/AppShell.vue'
 import SettingsDialog from '@/views/settings/SettingsDialog.vue'
 import { useUiStore, type LanguageMode, type ThemeMode, type FontSize, type FontFamily } from '@/stores/ui'
@@ -19,6 +20,7 @@ import { refreshTranslations } from '@/i18n/runtime'
 
 const ui = useUiStore()
 const auth = useAuthStore()
+const router = useRouter()
 
 onMounted(() => {
   ui.init()
@@ -26,6 +28,32 @@ onMounted(() => {
   refreshTranslations()
   setTimeout(refreshTranslations, 300)
 })
+
+/**
+ * 2026-12-09：监听全局未授权事件。
+ * httpA / httpB 在「401 且 refresh_token 也续期失败」时会清本地凭据并派发该事件，
+ * 这里统一把用户送回登录页 —— 避免页面停在「首页数据加载失败」的错误态里。
+ */
+let unbindUnauthorized: (() => void) | null = null
+
+onMounted(() => {
+  unbindUnauthorized = auth.bindUnauthorizedListener()
+})
+
+onUnmounted(() => {
+  unbindUnauthorized?.()
+  unbindUnauthorized = null
+})
+
+watch(
+  () => auth.sessionExpired,
+  (expired) => {
+    if (!expired) return
+    const current = router.currentRoute.value
+    if (current.path === '/login') return
+    void router.replace({ path: '/login', query: { redirect: current.fullPath, expired: '1' } })
+  }
+)
 
 /** 每个会话只同步一次，避免重复请求。 */
 let syncedFromServer = false

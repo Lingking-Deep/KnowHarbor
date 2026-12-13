@@ -33,17 +33,16 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.endpoints.kb_knowledge import _normalize_folder_path
-from app.core.exceptions import AppError, bad_request, forbidden, not_found
+from app.core.exceptions import AppError, ErrorCode, bad_request, forbidden, not_found
 from app.core.gotime import go_time
 from app.core.logging import get_logger
-from app.core.responses import request_id_of, success_body
 from app.db.session import get_session, get_write_session
 from app.middleware.auth import AuthPrincipal, get_principal
 from app.services.kb_audit import record_kb_activity
 from app.services.kb_authorization import (
     KBAccessDenied,
     KBAccessNotFound,
-    require_kb_update_access,
+    require_kb_role_access,
     resolve_kb_access,
 )
 
@@ -103,12 +102,15 @@ async def _kb_read(session: AsyncSession, principal: AuthPrincipal, kb_id: str) 
 
 
 async def _kb_write(session: AsyncSession, principal: AuthPrincipal, kb_id: str) -> dict[str, Any]:
+    """KB 写门禁（2026-12-12 H5-3）：工作空间 viewer 先拦 → require_kb_role_access(editor)。"""
+    if (getattr(principal, "role", "") or "").lower() in ("viewer", "readonly", "read"):
+        raise forbidden("查看权限账号不能执行写操作")
     try:
-        return await require_kb_update_access(session, principal, kb_id)
+        return await require_kb_role_access(session, principal, kb_id, "editor")
     except KBAccessNotFound:
         raise not_found("knowledge base not found") from None
     except KBAccessDenied:
-        raise forbidden("access denied") from None
+        raise forbidden("当前空间角色无权执行该操作") from None
 
 
 # ---------------------------------------------------------------------------
@@ -121,118 +123,19 @@ async def toggle_pin(
     principal: AuthPrincipal = Depends(get_principal),
     session: AsyncSession = Depends(_write_session),
 ) -> Any:
-    """对齐契约 TogglePinKnowledgeBase。
+    """置顶 —— 2026-12-12 H5-2 止血：功能未启用，返回 501。
 
-    ## 置顶是「每个用户 × 每个 KB」的状态，不是 KB 的属性
-
-    Go 把置顶存在 `user_kb_pins(tenant_id, user_id, kb_id, pinned_at)`，
-    而不写 `knowledge_bases.is_pinned` —— 否则 A 用户置顶会让 B 用户也看到置顶。
-    响应里回填的 `is_pinned` / `pinned_at` 是**从调用者视角**算出来的。
-
-    ## 查找 KB 刻意不加 tenant 过滤
-
-    Go 原文注释：路由守卫已确认调用者能看见该 KB（自己的 / 组织共享的 /
-    智能体共享的），在这里再按调用者 tenant 过滤，会把对共享 KB 的合法置顶
-    全部 404。置顶记录本身仍按 `(tenant_id, user_id)` 隔离。
+    原实现依赖 `user_kb_pins` 表，本库没有这张表，任何调用都会 500。
+    前端无入口、冻结契约未定义此路径，因此不建表，改为明确的 501「置顶功能未启用」。
+    仍先做读权限判定：无权者拿到 403，不借 501 泄露空间是否存在。
     """
-    row = (
-        await session.execute(
-            text(
-                "SELECT id, tenant_id, name, type, description, creator_id, "
-                "embedding_model_id, summary_model_id, vector_store_id, "
-                "indexing_strategy, chunking_config, extract_config, "
-                "created_at, updated_at FROM knowledge_bases "
-                "WHERE id = :id AND deleted_at IS NULL LIMIT 1"
-            ),
-            {"id": kb_id},
-        )
-    ).mappings().first()
-    if row is None:
-        raise not_found("knowledge base not found")
-
     await _kb_read(session, principal, kb_id)
-
-    user_id = str((principal.user or {}).get("id") or "")
-    tenant_id = int(getattr(principal, "tenant_id", 0) or 0)
-    if not user_id:
-        # 对齐契约：API-key 调用者没有个人身份，无法表达"这个人的置顶"
-        raise AppError(
-            ErrorCode.SERVICE_UNAVAILABLE, "pin requires an authenticated user", http_status=500
-        )
-
-    try:
-        existing = (
-            await session.execute(
-                text(
-                    "SELECT pinned_at FROM user_kb_pins "
-                    "WHERE tenant_id = :tid AND user_id = :uid AND kb_id = :kid LIMIT 1"
-                ),
-                {"tid": tenant_id, "uid": user_id, "kid": kb_id},
-            )
-        ).scalar()
-        currently_pinned = existing is not None
-
-        if currently_pinned:
-            await session.execute(
-                text(
-                    "DELETE FROM user_kb_pins WHERE tenant_id = :tid AND user_id = :uid "
-                    "AND kb_id = :kid"
-                ),
-                {"tid": tenant_id, "uid": user_id, "kid": kb_id},
-            )
-            pinned_at = None
-        else:
-            pinned_at = (
-                await session.execute(
-                    text(
-                        "INSERT INTO user_kb_pins (tenant_id, user_id, kb_id, pinned_at) "
-                        "VALUES (:tid, :uid, :kid, now()) "
-                        "ON CONFLICT (tenant_id, user_id, kb_id) DO UPDATE SET pinned_at = now() "
-                        "RETURNING pinned_at"
-                    ),
-                    {"tid": tenant_id, "uid": user_id, "kid": kb_id},
-                )
-            ).scalar()
-
-        await record_kb_activity(
-            session,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            action="kb.updated",
-            target_type="knowledge_base",
-            target_id=kb_id,
-            details={"pinned": not currently_pinned},
-            actor_user_id=user_id,
-            actor_role=str(getattr(principal, "role", "") or ""),
-        )
-        await session.commit()
-    except AppError:
-        await session.rollback()
-        raise
-    except Exception:
-        await session.rollback()
-        raise
-
-    # 响应体：与 KB 详情同形，额外带上当前视角的置顶状态
-    data = {
-        "id": row["id"],
-        "name": row["name"],
-        "type": row["type"] or "document",
-        "description": row["description"] or "",
-        "tenant_id": int(row["tenant_id"]),
-        "creator_id": row["creator_id"],
-        "embedding_model_id": row["embedding_model_id"] or "",
-        "summary_model_id": row["summary_model_id"] or "",
-        "vector_store_id": row["vector_store_id"] or "",
-        "indexing_strategy": row["indexing_strategy"] or {},
-        "chunking_config": row["chunking_config"] or {},
-        "extract_config": row["extract_config"] or {},
-        "created_at": go_time(row["created_at"]),
-        "updated_at": go_time(row["updated_at"]),
-        "is_pinned": not currently_pinned,
-        "pinned_at": go_time(pinned_at),
-    }
-    return success_body(data)
+    raise AppError(
+        ErrorCode.SERVICE_UNAVAILABLE,
+        "置顶功能未启用",
+        http_status=501,
+        details={"feature": "kb_pin"},
+    )
 
 
 # ---------------------------------------------------------------------------

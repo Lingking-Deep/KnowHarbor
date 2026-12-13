@@ -54,7 +54,12 @@ IMAGE_MIME = {
     "webp": "image/webp",
     "gif": "image/gif",
 }
-MAX_TEXT_CHARS = 12000
+# 附件解析结果上限（字符）。2026-12-10 提到 180000（与 prompt 附件预算对齐）：
+# 实测 qwen-plus 窗口 128K tokens ≈ 22 万字符，其中 18 万给附件、
+# 1.2 万给检索资料、余量给指令与输出。解析上限与 prompt 预算取同一值，
+# 是为了让"被截断"这件事能如实标记（truncated=true），
+# 而不是解析完整却在拼 prompt 时静默丢掉一截。
+MAX_TEXT_CHARS = 180000
 VISION_TIMEOUT = 90
 DEFAULT_VISION_MODEL = "qwen3-vl-plus"
 DEFAULT_VISION_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"

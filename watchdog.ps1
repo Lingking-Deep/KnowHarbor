@@ -82,7 +82,10 @@ $env:PYBACKEND_AUTH_ENABLED             = 'true'
 $env:PYBACKEND_JWT_SECRET               = $jwt
 $env:PYBACKEND_KB_CREATE_ENABLED        = 'true'
 $env:PYBACKEND_KB_UPDATE_ENABLED        = 'true'
-$env:PYBACKEND_KB_DELETE_ENABLED        = 'true'
+# KB_DELETE_ENABLED 语义是「Python 门禁 + Go 执行」，Go 已退出运行时 -> 保持 false。
+# 删除由 KB_DELETE_NATIVE_ENABLED（原生全链，自带同步兜底）负责。
+# 与 start_all.cmd / backend-python\.env / .env 保持同一口径，避免看门狗重启后行为漂移。
+$env:PYBACKEND_KB_DELETE_ENABLED        = 'false'
 $env:PYBACKEND_KB_DELETE_NATIVE_ENABLED = 'true'
 $env:PYBACKEND_KB_MEMBER_ENABLED        = 'true'
 $env:KH_JWT_SECRET                      = $jwt

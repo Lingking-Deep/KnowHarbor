@@ -64,8 +64,7 @@ from app.services.kb_authorization import (
     KBAccessDenied,
     KBAccessNotFound,
     filter_authorized_kbs,
-    require_kb_delete_access,
-    require_kb_update_access,
+    require_kb_role_access,
     resolve_kb_access,
 )
 
@@ -343,11 +342,12 @@ async def create_knowledge_base(
     if not settings.kb_create_enabled:
         raise not_found("接口不存在")
 
-    # 2. Contributor 门禁（对齐契约 g.Contributor() = RequireRole(TenantRoleContributor)；
-    #    角色不足 → 裸 403，与契约中间件形态一致）
+    # 2. Contributor 门禁（对齐契约 g.Contributor() = RequireRole(TenantRoleContributor)）。
+    #    2026-12-12 H5-2：原先返回裸 403 `{"error": ...}`，前端 extractMessage 取不到
+    #    error.message；改为标准信封 403 / 1002。
     role = str(getattr(principal, "role", "") or "").lower()
     if ROLE_LEVEL.get(role, 0) < ROLE_LEVEL[ROLE_CONTRIBUTOR]:
-        return JSONResponse(status_code=403, content=ROLE_INSUFFICIENT_BODY)
+        raise forbidden("当前工作空间角色无权新建空间")
 
     # 3. 读取并解析 body（上限 1 MiB，对齐契约 limitJSONBody）
     body = await request.body()
@@ -516,13 +516,13 @@ async def update_knowledge_base(
     if not settings.kb_update_enabled:
         raise not_found("接口不存在")
 
-    # 2. 授权（对齐契约 PUT 守卫链 OwnedKBOrAdmin + KBAccessWrite(editor) + handler L923-927）
+    # 2. 授权：2026-12-12 H5-2 改为空间 manager（工作空间 owner 直通；A-22 改名同走此处）。
     try:
-        current = await require_kb_update_access(session, principal, kb_id)
+        current = await require_kb_role_access(session, principal, kb_id, "manager")
     except KBAccessNotFound as exc:
         raise not_found(exc.message) from None
-    except KBAccessDenied as exc:
-        raise forbidden(str(exc.message)) from None
+    except KBAccessDenied:
+        raise forbidden("当前空间角色无权修改该空间") from None
 
     # 3. 读取并解析 body（上限 1 MiB，对齐契约 limitJSONBody + ShouldBindJSON 400）
     body = await request.body()
@@ -724,9 +724,9 @@ async def delete_knowledge_base(
         )
         raise not_found("接口不存在")
 
-    # 2. 删除权限门禁（必须用 require_kb_delete_access，不得复用更新门禁）
+    # 2. 删除权限门禁：2026-12-12 H5-2 改为 require_kb_role_access(manager)
     try:
-        kb = await require_kb_delete_access(session, principal, kb_id)
+        kb = await require_kb_role_access(session, principal, kb_id, "manager")
     except KBAccessNotFound as exc:
         _audit_kb_delete(
             request_id=request_id,
@@ -750,7 +750,7 @@ async def delete_knowledge_base(
             outcome="gate_denied",
             settings=settings,
         )
-        raise forbidden(str(exc.message)) from None
+        raise forbidden("当前空间角色无权删除该空间") from None
 
     # 3. tenant 归属防御式复核（门禁已保证；防止未来改动放宽该约束）
     if int(kb.get("tenant_id") or 0) != tenant_id:
@@ -915,6 +915,89 @@ async def delete_knowledge_base(
 # 工作包 E：KB 删除原生 Python 全链（kb_delete_native_enabled = true 时接管）
 # ---------------------------------------------------------------------------
 
+async def _collect_kb_doc_files(
+    session: AsyncSession, kb_id: str, tenant_id: int
+) -> list[tuple[str, str]]:
+    """取空间下全部文档（含已软删）的 (id, file_path)，供删除后清理磁盘目录。2026-12-12 H5-2"""
+    from sqlalchemy import text as _sql_text
+
+    rows = (
+        await session.execute(
+            _sql_text(
+                "SELECT id, file_path FROM knowledges "
+                "WHERE knowledge_base_id = :kid AND tenant_id = :tid"
+            ),
+            {"kid": kb_id, "tid": tenant_id},
+        )
+    ).all()
+    return [(str(r[0]), str(r[1] or "")) for r in rows]
+
+
+async def _revoke_kb_members(session: AsyncSession, kb_id: str) -> int:
+    """软删该空间全部 live kb_members 行，返回 rowcount（不 commit）。2026-12-12 H5-2"""
+    from sqlalchemy import text as _sql_text
+
+    res = await session.execute(
+        _sql_text(
+            "UPDATE kb_members SET deleted_at = now(), updated_at = now() "
+            "WHERE kb_id = :kid AND deleted_at IS NULL"
+        ),
+        {"kid": kb_id},
+    )
+    return int(res.rowcount or 0)
+
+
+async def _purge_kb_revisions(session: AsyncSession, kb_id: str) -> int:
+    """删除该空间全部 chunk_revisions（分片已删，历史无主），返回 rowcount（不 commit）。2026-12-13 H6 P2"""
+    from sqlalchemy import text as _sql_text
+
+    res = await session.execute(
+        _sql_text("DELETE FROM chunk_revisions WHERE knowledge_base_id = :kid"),
+        {"kid": kb_id},
+    )
+    return int(res.rowcount or 0)
+
+
+def _remove_kb_doc_dirs(tenant_id: int, doc_files: list[tuple[str, str]]) -> tuple[int, int]:
+    """删除 `<root>/<tid>/<doc_id>/` 上传目录（先删文件再删空目录）。2026-12-12 H5-2
+
+    安全闸：只处理「目录名 == 文档 id 且上一级目录名 == 租户 id」的目录；
+    路径形态对不上（演示数据的相对路径、外部存储）一律跳过，绝不按前缀递归删除。
+    失败只记 WARNING，不回滚已提交的删除事务。返回 (已删目录数, 失败数)。
+    """
+    from pathlib import Path
+
+    removed = 0
+    failed = 0
+    for doc_id, file_path in doc_files:
+        if not file_path:
+            continue
+        target = Path(file_path)
+        if not target.is_absolute():
+            target = Path.cwd() / target
+        folder = target.parent
+        if folder.name != doc_id or folder.parent.name != str(tenant_id):
+            continue
+        if not folder.is_dir():
+            continue
+        try:
+            children = sorted(folder.rglob("*"), key=lambda p: len(p.parts), reverse=True)
+            for child in children:
+                if child.is_dir():
+                    child.rmdir()
+                else:
+                    child.unlink()
+            folder.rmdir()
+            removed += 1
+        except Exception:  # noqa: BLE001
+            failed += 1
+            logger.warning(
+                "kb delete: remove upload dir failed",
+                extra={"doc_id": doc_id, "tenant_id": tenant_id},
+            )
+    return removed, failed
+
+
 async def _delete_knowledge_base_native(
     *,
     kb_id: str,
@@ -924,7 +1007,7 @@ async def _delete_knowledge_base_native(
     session: AsyncSession,
     settings: Settings,
 ) -> JSONResponse:
-    """原生删除全链：门禁（复用 A3 require_kb_delete_access）+ 服务事务 + 审计。
+    """原生删除全链：门禁（2026-12-12 H5-2 起为 require_kb_role_access(manager)）+ 服务事务 + 审计。
 
     开关 `PYBACKEND_KB_DELETE_NATIVE_ENABLED`（默认 false）；与 A3 开关互斥
     （同为 true -> 端点 500 拒绝服务，防止双重删除）。
@@ -932,7 +1015,7 @@ async def _delete_knowledge_base_native(
     职责边界（工作包 E，与前文 A3 不同）：
     - Python 原生执行：快照 -> 软删 -> 审计 -> shares/data_sources 清理 ->
       kb:delete 入队（py 队列）-> 异步任务软删 chunks/knowledges/wiki；
-    - 门禁复用 A3 的 require_kb_delete_access（manager 角色要求，fail-closed）；
+    - 门禁为 require_kb_role_access(manager)（工作空间 owner 直通，其余看 kb_members；fail-closed）；
     - 服务 self-contained：`delete_knowledge_base` 自行 commit 成功事务，
       失败抛 KBDeleteNotFound / 其它异常由全局异常处理器映射 404/500；
     - arq 投递池：lazily 获取（进程级单例），Redis 未启用 -> fail-closed 503；
@@ -942,13 +1025,14 @@ async def _delete_knowledge_base_native(
     返回 200 `{"success": true, "message": "...", "async_task_id": "..."}`；
     （与 A3 的 Go 原响应不同 —— 原生路径由 Python 定义响应契约）。
     """
-    # 1. 门禁（复用 A3：manager 角色；fail-closed）
+    # 1. 门禁：2026-12-12 H5-2 改为 require_kb_role_access(manager)（工作空间 owner 直通，
+    #    其余看 kb_members），去掉旧门禁的归属层；fail-closed。
     try:
-        await require_kb_delete_access(session, principal, kb_id)
+        await require_kb_role_access(session, principal, kb_id, "manager")
     except KBAccessNotFound as exc:
         raise not_found(exc.message) from None
-    except KBAccessDenied as exc:
-        raise forbidden(exc.message) from None
+    except KBAccessDenied:
+        raise forbidden("当前空间角色无权删除该空间") from None
 
     # 2. arq 投递池（Redis 未启用 -> fail-closed 503）
     try:
@@ -975,7 +1059,12 @@ async def _delete_knowledge_base_native(
             extra={"kb_id": kb_id, "reason": type(exc).__name__},
         )
         tid = int(principal.tenant_id)
+        doc_files: list[tuple[str, str]] = []
+        members_revoked = 0
+        revisions_deleted = 0
         try:
+            # 2026-12-12 H5-2：先取出文档 id / 路径（删行后就查不到了），供提交后删磁盘目录
+            doc_files = await _collect_kb_doc_files(session, kb_id, tid)
             await session.execute(
                 _sql_text(
                     "DELETE FROM chunks WHERE knowledge_id IN "
@@ -983,6 +1072,7 @@ async def _delete_knowledge_base_native(
                 ),
                 {"kid": kb_id},
             )
+            revisions_deleted = await _purge_kb_revisions(session, kb_id)
             await session.execute(
                 _sql_text("DELETE FROM knowledges WHERE knowledge_base_id = :kid"),
                 {"kid": kb_id},
@@ -997,7 +1087,11 @@ async def _delete_knowledge_base_native(
             if not res.rowcount:
                 await session.rollback()
                 raise not_found("knowledge base not found")
+            # 2026-12-12 H5-2：连带软删该空间全部 kb_members（否则授权行挂在已删空间上成残留）
+            members_revoked = await _revoke_kb_members(session, kb_id)
             await session.commit()
+        except AppError:
+            raise
         except Exception as inner:  # noqa: BLE001
             try:
                 await session.rollback()
@@ -1005,11 +1099,23 @@ async def _delete_knowledge_base_native(
                 pass
             logger.exception("kb delete sync fallback failed", extra={"kb_id": kb_id})
             raise AppError(
-                ErrorCode.INTERNAL,
+                ErrorCode.INTERNAL_SERVER,
                 f"删除失败：{type(inner).__name__}",
                 http_status=500,
             ) from None
 
+        dirs_removed, dirs_failed = _remove_kb_doc_dirs(tid, doc_files)
+        logger.info(
+            "kb delete: sync cleanup done",
+            extra={
+                "kb_id": kb_id,
+                "docs": len(doc_files),
+                "members_revoked": members_revoked,
+                "revisions_deleted": revisions_deleted,
+                "dirs_removed": dirs_removed,
+                "dirs_failed": dirs_failed,
+            },
+        )
         _audit_kb_delete(
             request_id=request_id,
             user_id=str((principal.user or {}).get("id") or ""),
@@ -1024,7 +1130,15 @@ async def _delete_knowledge_base_native(
             status_code=200,
             content={
                 "success": True,
-                "data": {"kb_id": kb_id, "mode": "sync", "async_task_id": None},
+                "data": {
+                    "kb_id": kb_id,
+                    "mode": "sync",
+                    "async_task_id": None,
+                    "documents_deleted": len(doc_files),
+                    "members_revoked": members_revoked,
+                    "revisions_deleted": revisions_deleted,
+                    "dirs_removed": dirs_removed,
+                },
                 "message": "已同步删除（本部署未启用异步队列）",
             },
         )
@@ -1048,6 +1162,14 @@ async def _delete_knowledge_base_native(
         ) from None
 
     # 3. 服务事务（快照 + 软删 + 审计 + 清理 + 入队，同事务 commit）
+    # 2026-12-12 H5-2：先取文档路径（异步任务会删 knowledges 行），成功后再清授权行与磁盘目录
+    tid_async = int(principal.tenant_id)
+    try:
+        doc_files_async = await _collect_kb_doc_files(session, kb_id, tid_async)
+    except Exception:  # noqa: BLE001 - 只影响磁盘清理，不影响删除本身
+        await session.rollback()
+        doc_files_async = []
+        logger.warning("kb delete: collect doc files failed", extra={"kb_id": kb_id})
     try:
         outcome = await kb_delete_service.delete_knowledge_base(
             session,
@@ -1103,6 +1225,27 @@ async def _delete_knowledge_base_native(
         ) from None
 
     # 4. 成功 200（Python 原生响应契约）
+    try:
+        revoked_async = await _revoke_kb_members(session, kb_id)
+        revisions_deleted_async = await _purge_kb_revisions(session, kb_id)
+        await session.commit()
+    except Exception:  # noqa: BLE001 - 删除已提交，授权行清理失败只告警
+        await session.rollback()
+        revoked_async = 0
+        revisions_deleted_async = 0
+        logger.warning("kb delete: revoke kb_members failed", extra={"kb_id": kb_id})
+    dirs_removed_async, dirs_failed_async = _remove_kb_doc_dirs(tid_async, doc_files_async)
+    logger.info(
+        "kb delete: async cleanup done",
+        extra={
+            "kb_id": kb_id,
+            "docs": len(doc_files_async),
+            "members_revoked": revoked_async,
+            "revisions_deleted": revisions_deleted_async,
+            "dirs_removed": dirs_removed_async,
+            "dirs_failed": dirs_failed_async,
+        },
+    )
     _audit_kb_delete(
         request_id=request_id,
         user_id=str((principal.user or {}).get("id") or ""),

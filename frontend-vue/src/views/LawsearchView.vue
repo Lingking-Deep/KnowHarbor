@@ -98,10 +98,60 @@ function locatorText(locator: Locator | undefined): string {
   return ''
 }
 
-/** 相似度 → 百分比文案。 */
-function scoreText(score: number): string {
+/**
+ * 评分字段的语义（2026-12-09 修复「相似度 900.0%」）。
+ *
+ * 后端的 `SearchItem.score` 是**同一字段承载两种量**，含义由本次检索的 `strategy` 决定：
+ *   - `strategy = 'vector'`           → 向量余弦相似度，本身就在 0~1（实测 0.713243 → 71.3%）
+ *   - `strategy = 'keyword'`          → 关键词在片段内的**命中次数**，无上界（实测 10 / 16）
+ *   - `strategy = 'keyword-fallback'` → 同为命中次数（向量不可用时的降级路径）
+ *
+ * 旧实现无条件 `score * 100` 拼「相似度」，于是命中 9 次被渲染成「相似度 900.0%」。
+ *
+ * 现在的处理：两种策略都显示百分比，但**都必须落在 0–100%**。
+ * 命中次数没有理论上界，直接用次数×100 必然溢出，因此用「本次结果集内的最高命中次数」
+ * 作为 100% 基准做归一化 —— 这只是显示层换算，**不改变后端评分、排序与检索逻辑**。
+ * 注意名称分开：`vector` 是余弦相似度，`keyword` 是关键词匹配度，两者不是同一个量。
+ */
+function scoreLabel(strategy: string | undefined): string {
+  if (strategy === 'vector') return '相似度'
+  if (strategy === 'keyword' || strategy === 'keyword-fallback') return '关键词匹配度'
+  return '评分'
+}
+
+/** 本次结果集中关键词路径的最高命中次数（仅用作百分比归一化的基准）。 */
+const keywordMaxHits = computed<number>(() => {
+  const strategy = result.value?.strategy
+  if (strategy !== 'keyword' && strategy !== 'keyword-fallback') return 0
+  return hits.value.reduce((max, hit) => {
+    const v = Number.isFinite(hit.score) ? hit.score : 0
+    return v > max ? v : max
+  }, 0)
+})
+
+/** 把任意数值夹到 0–100 之间（防御浮点误差与异常数据）。 */
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  if (value < 0) return 0
+  if (value > 100) return 100
+  return value
+}
+
+/** 评分 → 百分比文案，输出恒定落在 0–100%。 */
+function scoreText(score: number, strategy: string | undefined): string {
   if (!Number.isFinite(score)) return '—'
-  return `${(score * 100).toFixed(1)}%`
+  if (strategy === 'vector') {
+    // 余弦相似度本身就是 0~1；夹一次防止异常值越界
+    return `${clampPercent(score * 100).toFixed(1)}%`
+  }
+  if (strategy === 'keyword' || strategy === 'keyword-fallback') {
+    const max = keywordMaxHits.value
+    // 命中次数上限未知，以本次最高命中次数为 100% 基准做归一化
+    if (max <= 0) return '0.0%'
+    return `${clampPercent((score / max) * 100).toFixed(1)}%`
+  }
+  // 无法确认含义时不换算、不猜单位，保留原始数值
+  return String(score)
 }
 
 /** 是否已被人工标记核验。 */
@@ -494,7 +544,7 @@ function hl(text: string | null | undefined): string {
             <div>
               <b v-html="hl(hit.document_name)"></b>
               <div class="muted">
-                ［{{ hit.doc_type }}］片段 {{ hit.seq }} · 相似度 {{ scoreText(hit.score) }}
+                ［{{ hit.doc_type }}］片段 {{ hit.seq }} · {{ scoreLabel(result?.strategy) }} {{ scoreText(hit.score, result?.strategy) }}
                 <template v-if="locatorText(hit.locator)">
                   · {{ locatorText(hit.locator) }}
                 </template>

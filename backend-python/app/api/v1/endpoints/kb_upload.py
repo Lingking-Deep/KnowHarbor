@@ -76,8 +76,7 @@ from app.services.kb_audit import record_kb_activity
 from app.services.kb_authorization import (
     KBAccessDenied,
     KBAccessNotFound,
-    require_kb_update_access,
-    resolve_kb_access,
+    require_kb_role_access,
 )
 
 logger = get_logger(__name__)
@@ -188,13 +187,18 @@ def _to_knowledge(row: Any) -> dict[str, Any]:
 async def _require_kb_write(
     session: AsyncSession, principal: AuthPrincipal, kb_id: str
 ) -> dict[str, Any]:
-    """KB 写门禁（对齐契约 OwnedKBOrAdmin + KBAccessWrite）。"""
+    """KB 写门禁（2026-12-12 H5-3）：工作空间 viewer 先拦 → require_kb_role_access(editor)。
+
+    原先的旧门禁带归属层（OwnedKBOrAdmin），非空间创建者的 editor 成员上传会被 403。
+    """
+    if (getattr(principal, "role", "") or "").lower() in ("viewer", "readonly", "read"):
+        raise forbidden("查看权限账号不能执行写操作")
     try:
-        return await require_kb_update_access(session, principal, kb_id)
+        return await require_kb_role_access(session, principal, kb_id, "editor")
     except KBAccessNotFound:
         raise not_found("knowledge base not found") from None
     except KBAccessDenied:
-        raise forbidden("Access denied: insufficient knowledge base permission") from None
+        raise forbidden("当前空间角色无权执行该操作") from None
 
 
 # ---------------------------------------------------------------------------
@@ -760,13 +764,8 @@ async def batch_download_knowledge(
     「已存原始文件」读，实际体积受已有文档约束）；响应本身用
     StreamingResponse 逐块吐出，避免整包驻留。
     """
-    # 原始文件下载沿用写授权（对齐契约 路由守卫）
-    try:
-        await require_kb_update_access(session, principal, kb_id)
-    except KBAccessNotFound:
-        raise not_found("knowledge base not found") from None
-    except KBAccessDenied:
-        raise forbidden("Access denied: insufficient knowledge base permission") from None
+    # 原始文件下载沿用写授权（对齐契约 路由守卫）；2026-12-12 H5-3 与上传同口径（editor，去归属层）
+    await _require_kb_write(session, principal, kb_id)
 
     body = await _read_json_body(request)
     ids = body.get("knowledge_ids")
